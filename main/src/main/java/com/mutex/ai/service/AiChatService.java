@@ -6,9 +6,9 @@ import com.mutex.ai.model.ChatSession;
 import com.mutex.ai.model.CodeChunk;
 import com.mutex.ai.repository.ChatSessionRepository;
 import com.mutex.common.exception.ApiException;
-import com.mutex.project.model.Project;
+import com.mutex.project.model.ProjectSession;
 import com.mutex.project.model.ProjectFile;
-import com.mutex.project.repository.ProjectRepository;
+import com.mutex.project.repository.ProjectSessionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,7 +26,7 @@ import java.util.*;
 @Slf4j
 public class AiChatService {
     private final ChatSessionRepository chatSessionRepository;
-    private final ProjectRepository projectRepository;
+    private final ProjectSessionRepository projectSessionRepository;
     private final CodeIndexingService codeIndexingService;
 
     @Value("${ai.openai.api-key:}")
@@ -42,7 +42,7 @@ public class AiChatService {
     private static final int MAX_SMALL_PROJECT_BYTES = 50 * 1024;
 
     public Flux<String> sendMessage(String projectId, String userId, ChatRequest request) {
-        return projectRepository.findById(projectId)
+        return projectSessionRepository.findById(projectId)
             .switchIfEmpty(Mono.error(ApiException.notFound("Project not found")))
             .flatMapMany(project -> {
                 long totalBytes = 0; // TODO: Fetch from S3/Docker
@@ -122,7 +122,7 @@ public class AiChatService {
         return saveMessage(session, content, "assistant");
     }
 
-    private String buildSystemPrompt(Project project, String context) {
+    private String buildSystemPrompt(ProjectSession project, String context) {
         return "You are an AI coding assistant for the Mutex platform. " +
             "You are helping a developer work on the project: \"" + project.getName() + "\".\n\n" +
             "The project uses: " + project.getDockerImage() + "\n\n" +
@@ -135,7 +135,7 @@ public class AiChatService {
             "- Format code blocks with appropriate language tags";
     }
 
-    private String buildSmallProjectContext(Project project, String currentFilePath) {
+    private String buildSmallProjectContext(ProjectSession project, String currentFilePath) {
         StringBuilder sb = new StringBuilder();
         sb.append(codeIndexingService.buildFileTree(project)).append("\n");
         if (currentFilePath != null) {
@@ -146,7 +146,7 @@ public class AiChatService {
         return sb.toString();
     }
 
-    private String buildLargeProjectContext(Project project, String currentFilePath, List<CodeChunk> relevantChunks) {
+    private String buildLargeProjectContext(ProjectSession project, String currentFilePath, List<CodeChunk> relevantChunks) {
         StringBuilder sb = new StringBuilder();
         sb.append(codeIndexingService.buildFileTree(project)).append("\n");
         if (currentFilePath != null) {

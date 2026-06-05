@@ -1,6 +1,9 @@
 package com.mutex.terminal.handler;
 
-import com.mutex.project.repository.ProjectRepository;
+import com.github.dockerjava.api.command.ExecCreateCmdResponse;
+import com.github.dockerjava.api.async.ResultCallback;
+import com.github.dockerjava.api.model.Frame;
+import com.mutex.project.repository.ProjectSessionRepository;
 import com.mutex.terminal.model.TerminalSession;
 import com.mutex.terminal.repository.TerminalSessionRepository;
 import com.mutex.terminal.service.DockerTerminalService;
@@ -13,8 +16,11 @@ import org.springframework.web.reactive.socket.WebSocketSession;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.io.IOException;
 import java.net.URI;
-import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -23,13 +29,11 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class TerminalWebSocketHandler implements WebSocketHandler {
     private final DockerTerminalService dockerTerminalService;
-    private final ProjectRepository projectRepository;
+    private final ProjectSessionRepository projectSessionRepository;
     private final TerminalSessionRepository terminalSessionRepository;
 
-    // Map of wsSessionId -> output sink
     private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
-    // Map of wsSessionId -> containerId
-    private final Map<String, String> containerIds = new ConcurrentHashMap<>();
+    private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
 
     @Override
     public Mono<Void> handle(WebSocketSession session) {
@@ -41,8 +45,17 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         Sinks.Many<String> outputSink = Sinks.many().multicast().onBackpressureBuffer();
         outputSinks.put(wsSessionId, outputSink);
 
-        // Setup container on connect
-        Mono<Void> setupMono = projectRepository.findById(projectId)
+        PipedInputStream pin = new PipedInputStream();
+        PipedOutputStream pout = new PipedOutputStream();
+        try {
+            pout.connect(pin);
+        } catch (IOException e) {
+            log.error("Pipe connect error", e);
+            return Mono.empty();
+        }
+        inputStreams.put(wsSessionId, pout);
+
+        Mono<Void> setupMono = projectSessionRepository.findById(projectId)
             .flatMap(project ->
                 terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
                     .switchIfEmpty(
@@ -53,9 +66,32 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
             )
             .doOnNext(ts -> {
                 TerminalSession terminalSession = (TerminalSession) ts;
-                containerIds.put(wsSessionId, terminalSession.getContainerId());
-                outputSink.tryEmitNext("\r\n\033[32mContainer ready. Type your commands below.\033[0m\r\n$ ");
-                log.info("Container ready: {}", terminalSession.getContainerId());
+                try {
+                    ExecCreateCmdResponse execCreate = dockerTerminalService.dockerClient.execCreateCmd(terminalSession.getContainerId())
+                        .withAttachStdout(true)
+                        .withAttachStderr(true)
+                        .withAttachStdin(true)
+                        .withTty(true)
+                        .withCmd("sh")
+                        .exec();
+
+                    dockerTerminalService.dockerClient.execStartCmd(execCreate.getId())
+                        .withTty(true)
+                        .withStdIn(pin)
+                        .exec(new ResultCallback.Adapter<Frame>() {
+                            @Override
+                            public void onNext(Frame frame) {
+                                if (frame != null && frame.getPayload() != null) {
+                                    outputSink.tryEmitNext(new String(frame.getPayload(), StandardCharsets.UTF_8));
+                                }
+                            }
+                        });
+                    outputSink.tryEmitNext("\r\n\033[32mContainer ready.\033[0m\r\n");
+                    log.info("Interactive shell attached for container: {}", terminalSession.getContainerId());
+                } catch (Exception e) {
+                    log.error("Failed to attach interactive shell: {}", e.getMessage(), e);
+                    outputSink.tryEmitNext("\r\n\033[31mTerminal Error: " + e.getMessage() + "\033[0m\r\n");
+                }
             })
             .doOnError(e -> {
                 log.error("Failed to setup container for project {}: {}", projectId, e.getMessage());
@@ -63,50 +99,39 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
             })
             .then();
 
-        // Handle incoming commands
         Mono<Void> incomingMono = session.receive()
             .map(WebSocketMessage::getPayloadAsText)
             .flatMap(command -> {
-                String containerId = containerIds.get(wsSessionId);
-                if (containerId == null) {
-                    outputSink.tryEmitNext("Container not ready yet...\r\n");
-                    return Mono.empty();
+                PipedOutputStream out = inputStreams.get(wsSessionId);
+                if (out != null) {
+                    try {
+                        out.write(command.getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                        dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
+                    } catch (IOException e) {
+                        log.error("Write error", e);
+                    }
                 }
-                log.debug("Executing in {}: {}", containerId, command);
-                return dockerTerminalService.updateLastActivity(wsSessionId)
-                    .then(dockerTerminalService.execCommand(containerId, command))
-                    .doOnNext(output -> {
-                        outputSink.tryEmitNext(output + "\r\n$ ");
-                    });
+                return Mono.empty();
             })
             .then();
 
-        // Send output to WebSocket
         Flux<WebSocketMessage> outgoing = outputSink.asFlux()
             .map(session::textMessage);
 
-        // Cleanup on disconnect
         Mono<Void> cleanup = Mono.fromRunnable(() -> {
-            String containerId = containerIds.remove(wsSessionId);
             outputSinks.remove(wsSessionId);
-            if (containerId != null) {
-                terminalSessionRepository.findByContainerId(containerId)
-                    .flatMap(termSession -> {
-                        termSession.setStatus("STOPPED");
-                        return terminalSessionRepository.save(termSession);
-                    })
-                    .then(dockerTerminalService.stopContainer(containerId))
-                    .then(dockerTerminalService.removeContainer(containerId))
-                    .subscribe(
-                        v -> log.info("Cleaned up container {} on disconnect", containerId),
-                        e -> log.error("Cleanup error: {}", e.getMessage())
-                    );
+            PipedOutputStream out = inputStreams.remove(wsSessionId);
+            if (out != null) {
+                try { out.close(); } catch (IOException ignored) {}
             }
+            try { pin.close(); } catch (IOException ignored) {}
             log.info("WebSocket disconnected: session={}", wsSessionId);
         });
 
         return setupMono
-            .then(session.send(outgoing).doFinally(s -> cleanup.subscribe()))
+            .thenMany(Flux.merge(session.send(outgoing), incomingMono))
+            .then()
             .doFinally(s -> cleanup.subscribe());
     }
 

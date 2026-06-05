@@ -2,9 +2,9 @@ package com.mutex.ai.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mutex.ai.model.CodeChunk;
-import com.mutex.project.model.Project;
+import com.mutex.project.model.ProjectSession;
 import com.mutex.project.model.ProjectFile;
-import com.mutex.project.repository.ProjectRepository;
+import com.mutex.project.repository.ProjectSessionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -23,7 +23,7 @@ import java.util.*;
 @Slf4j
 public class CodeIndexingService {
     private final ReactiveRedisTemplate<String, Object> redisTemplate;
-    private final ProjectRepository projectRepository;
+    private final ProjectSessionRepository projectSessionRepository;
     private final ObjectMapper objectMapper;
 
     private static final int MAX_SMALL_PROJECT_BYTES = 50 * 1024; // 50KB
@@ -40,7 +40,7 @@ public class CodeIndexingService {
     private String embeddingModel;
 
     public Mono<Void> indexProject(String projectId) {
-        return projectRepository.findById(projectId)
+        return projectSessionRepository.findById(projectId)
             .flatMap(project -> {
                 long totalBytes = 0; // TODO: Fetch file metadata from S3
 
@@ -164,11 +164,11 @@ public class CodeIndexingService {
         return dot / (Math.sqrt(normA) * Math.sqrt(normB));
     }
 
-    public String buildFileTree(Project project) {
+    public String buildFileTree(ProjectSession project) {
         return "Project file structure:\n- (Not loaded)";
     }
 
-    public String buildAllFilesContext(Project project) {
+    public String buildAllFilesContext(ProjectSession project) {
         return "";
     }
 }

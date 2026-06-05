@@ -31,27 +31,6 @@ public class LocalStorageService {
         return filePart.transferTo(path).thenReturn(key);
     }
 
-    public Mono<String> saveProjectZipFromMemory(String id, List<com.mutex.project.model.ProjectFile> files) {
-        return Mono.fromCallable(() -> {
-            String key = PROJECTS_DIR + "/" + id + ".zip";
-            Path path = Paths.get(STORAGE_DIR, PROJECTS_DIR, id + ".zip");
-            java.io.File parentDir = path.getParent().toFile();
-            if (!parentDir.exists()) {
-                parentDir.mkdirs();
-            }
-            try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(path.toFile()))) {
-                for (com.mutex.project.model.ProjectFile file : files) {
-                    if (file.isDirectory()) continue;
-                    java.util.zip.ZipEntry zipEntry = new java.util.zip.ZipEntry(file.getPath());
-                    zos.putNextEntry(zipEntry);
-                    zos.write(file.getContent().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    zos.closeEntry();
-                }
-            }
-            return key;
-        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
-    }
-
     public InputStream getFileStream(String key) throws FileNotFoundException {
         Path path = Paths.get(STORAGE_DIR, key);
         return new FileInputStream(path.toFile());

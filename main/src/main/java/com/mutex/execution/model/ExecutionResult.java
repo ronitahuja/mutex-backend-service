@@ -15,6 +15,8 @@ public class ExecutionResult {
     private int passedTests;
     private int failedTests;
     private long executionTimeMs;
+        @Builder.Default
+        private boolean isPublic = true;
 
     @Data
     @Builder
@@ -26,5 +28,7 @@ public class ExecutionResult {
         private boolean passed;
         private String message;
         private long executionTimeMs;
+        @Builder.Default
+        private boolean isPublic = true;
     }
 }

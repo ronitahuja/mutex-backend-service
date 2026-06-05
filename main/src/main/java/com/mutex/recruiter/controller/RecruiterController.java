@@ -6,11 +6,11 @@ import com.mutex.recruiter.dto.LLMSettingsRequest;
 import com.mutex.recruiter.dto.RecordingChunkRequest;
 import com.mutex.recruiter.dto.ShareProjectRequest;
 import com.mutex.recruiter.model.ProjectAccess;
-import com.mutex.recruiter.model.RecruiterProject;
+import com.mutex.project.model.Project;
 import com.mutex.recruiter.model.ScreenRecording;
 import com.mutex.recruiter.model.UserLLMSettings;
-import com.mutex.recruiter.service.ProjectGeneratorService;
-import com.mutex.recruiter.service.RecruiterService;
+import com.mutex.project.service.ProjectGeneratorService;
+import com.mutex.project.service.ProjectService;
 import com.mutex.recruiter.service.ScreenRecordingService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -34,56 +34,59 @@ import java.util.Map;
 @Tag(name = "Recruiter Dashboard", description = "Endpoints for recruiters to manage coding challenges")
 public class RecruiterController {
 
-    private final RecruiterService recruiterService;
+    private final ProjectService projectService;
     private final ProjectGeneratorService projectGeneratorService;
     private final ScreenRecordingService screenRecordingService;
     private final com.mutex.config.LocalStorageService localStorageService;
 
     @PostMapping("/projects/generate")
     @Operation(summary = "Generate a project using AI based on description")
-    public Mono<ApiResponse<RecruiterProject>> generateProject(
+    public Mono<ApiResponse<Project>> generateProject(
             @RequestBody Map<String, String> request,
             Authentication authentication) {
         String description = request.get("description");
         String dockerImage = request.get("dockerImage");
         String difficulty = request.get("difficulty");
-        return projectGeneratorService.generateProject(authentication.getName(), description, dockerImage, difficulty)
+        String category = request.get("category");
+        String language = request.get("language");
+        // isPublic = false, ownerId = authentication.getName() for Recruiters
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName())
                 .map(ApiResponse::success);
     }
 
     @PostMapping("/projects")
     @Operation(summary = "Create a new custom project manually")
-    public Mono<ApiResponse<RecruiterProject>> createProject(
+    public Mono<ApiResponse<Project>> createProject(
             @Valid @RequestBody CreateRecruiterProjectRequest request,
             Authentication authentication) {
-        return recruiterService.createProject(request, authentication.getName())
+        return projectService.createProject(request, false, authentication.getName())
                 .map(ApiResponse::success);
     }
 
     @GetMapping("/projects")
     @Operation(summary = "Get all projects for the logged-in recruiter")
-    public Mono<ApiResponse<List<RecruiterProject>>> getProjects(Authentication authentication) {
-        return recruiterService.getRecruiterProjects(authentication.getName())
+    public Mono<ApiResponse<List<Project>>> getProjects(Authentication authentication) {
+        return projectService.getProjects(false, authentication.getName())
             .collectList()
             .map(ApiResponse::success);
     }
 
     @GetMapping("/projects/{projectId}")
     @Operation(summary = "Get project details by ID")
-    public Mono<ApiResponse<RecruiterProject>> getProject(
+    public Mono<ApiResponse<Project>> getProject(
             @PathVariable String projectId,
             Authentication authentication) {
-        return recruiterService.getProjectById(projectId, authentication.getName())
+        return projectService.getProjectById(projectId, false, authentication.getName())
                 .map(ApiResponse::success);
     }
 
     @PutMapping("/projects/{projectId}")
     @Operation(summary = "Update an existing project")
-    public Mono<ApiResponse<RecruiterProject>> updateProject(
+    public Mono<ApiResponse<Project>> updateProject(
             @PathVariable String projectId,
             @Valid @RequestBody CreateRecruiterProjectRequest request,
             Authentication authentication) {
-        return recruiterService.updateProject(projectId, request, authentication.getName())
+        return projectService.updateProject(projectId, request, false, authentication.getName())
                 .map(ApiResponse::success);
     }
 
@@ -95,10 +98,10 @@ public class RecruiterController {
             Authentication authentication) {
         return localStorageService.saveProjectZip(projectId, file)
                 .flatMap(key ->
-                    recruiterService.getProjectById(projectId, authentication.getName())
+                    projectService.getProjectById(projectId, false, authentication.getName())
                         .flatMap(existing -> {
                             existing.setS3Key(key);
-                            return recruiterService.saveProject(existing);
+                            return projectService.saveProject(existing);
                         })
                         .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
                 );
@@ -127,31 +130,31 @@ public class RecruiterController {
 
     @PutMapping("/projects/{projectId}/testcases/{tcId}")
     @Operation(summary = "Create or update testcase")
-    public Mono<ApiResponse<RecruiterProject>> upsertTestCase(
+    public Mono<ApiResponse<Project>> upsertTestCase(
             @PathVariable String projectId, @PathVariable String tcId,
             @RequestBody Map<String, Object> testCase,
             Authentication authentication) {
-        return recruiterService.getProjectById(projectId, authentication.getName())
+        return projectService.getProjectById(projectId, false, authentication.getName())
                 .flatMap(t -> {
                     Map<String, Object> tcs = t.getTestCases();
                     if (tcs == null) tcs = new java.util.HashMap<>();
                     testCase.put("id", tcId);
                     tcs.put(tcId, testCase);
                     t.setTestCases(tcs);
-                    return recruiterService.saveProject(t);
+                    return projectService.saveProject(t);
                 })
                 .map(saved -> ApiResponse.success("Test case saved", saved));
     }
 
     @DeleteMapping("/projects/{projectId}/testcases/{tcId}")
     @Operation(summary = "Delete testcase")
-    public Mono<ApiResponse<RecruiterProject>> deleteTestCase(
+    public Mono<ApiResponse<Project>> deleteTestCase(
             @PathVariable String projectId, @PathVariable String tcId,
             Authentication authentication) {
-        return recruiterService.getProjectById(projectId, authentication.getName())
+        return projectService.getProjectById(projectId, false, authentication.getName())
                 .flatMap(t -> {
                     if (t.getTestCases() != null) t.getTestCases().remove(tcId);
-                    return recruiterService.saveProject(t);
+                    return projectService.saveProject(t);
                 })
                 .map(saved -> ApiResponse.success("Test case deleted", saved));
     }
@@ -162,7 +165,7 @@ public class RecruiterController {
             @PathVariable String projectId,
             @Valid @RequestBody ShareProjectRequest request,
             Authentication authentication) {
-        return recruiterService.shareProject(projectId, request, authentication.getName())
+        return projectService.shareProject(projectId, request, authentication.getName())
                 .thenReturn(ApiResponse.<Void>successMessage("Project shared successfully"));
     }
 
@@ -171,7 +174,7 @@ public class RecruiterController {
     public Mono<ApiResponse<List<ProjectAccess>>> getProjectAccess(
             @PathVariable String projectId,
             Authentication authentication) {
-        return recruiterService.getProjectUsers(projectId, authentication.getName())
+        return projectService.getProjectUsers(projectId, authentication.getName())
             .collectList()
             .map(ApiResponse::success);
     }
@@ -182,7 +185,7 @@ public class RecruiterController {
             @PathVariable String projectId,
             @PathVariable String email,
             Authentication authentication) {
-        return recruiterService.revokeAccess(projectId, email, authentication.getName())
+        return projectService.revokeAccess(projectId, email, authentication.getName())
                 .thenReturn(ApiResponse.<Void>successMessage("Access revoked successfully"));
     }
 
@@ -192,7 +195,7 @@ public class RecruiterController {
             @PathVariable String projectId,
             @PathVariable String email,
             Authentication authentication) {
-        return recruiterService.getLLMSettings(projectId, email, authentication.getName())
+        return projectService.getLLMSettings(projectId, email, authentication.getName())
                 .map(ApiResponse::success);
     }
 
@@ -203,7 +206,7 @@ public class RecruiterController {
             @PathVariable String email,
             @Valid @RequestBody LLMSettingsRequest request,
             Authentication authentication) {
-        return recruiterService.saveLLMSettings(projectId, email, request, authentication.getName())
+        return projectService.saveLLMSettings(projectId, email, request, authentication.getName())
                 .map(ApiResponse::success);
     }
 
@@ -213,7 +216,7 @@ public class RecruiterController {
             @PathVariable String projectId,
             @PathVariable String email,
             Authentication authentication) {
-        return recruiterService.getRecordingInfo(projectId, email, authentication.getName())
+        return projectService.getRecordingInfo(projectId, email, authentication.getName())
                 .map(ApiResponse::success);
     }
 
@@ -223,7 +226,7 @@ public class RecruiterController {
             @PathVariable String projectId,
             @Valid @RequestBody RecordingChunkRequest request,
             Authentication authentication) {
-        return recruiterService.saveRecordingChunk(projectId, request, authentication.getName())
+        return projectService.saveRecordingChunk(projectId, request, authentication.getName())
                 .map(ApiResponse::success);
     }
     
@@ -262,7 +265,7 @@ public class RecruiterController {
     public Mono<ApiResponse<Void>> deleteProject(
             @PathVariable String projectId,
             Authentication authentication) {
-        return recruiterService.deleteProject(projectId, authentication.getName())
+        return projectService.deleteProject(projectId, false, authentication.getName())
                 .thenReturn(ApiResponse.<Void>successMessage("Project and all associated data deleted"));
     }
 }

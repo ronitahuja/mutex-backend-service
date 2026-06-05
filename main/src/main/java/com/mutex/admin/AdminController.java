@@ -5,8 +5,10 @@ import com.mutex.auth.model.UserRole;
 import com.mutex.auth.repository.RecruiterUserRepository;
 import com.mutex.common.dto.ApiResponse;
 import com.mutex.common.exception.ApiException;
-import com.mutex.project.model.Template;
-import com.mutex.project.service.TemplateService;
+import com.mutex.project.model.Project;
+import com.mutex.project.service.ProjectService;
+import com.mutex.project.service.ProjectGeneratorService;
+import com.mutex.config.LocalStorageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -18,48 +20,56 @@ import reactor.core.publisher.Mono;
 import java.time.LocalDateTime;
 import java.util.*;
 
-import com.mutex.config.LocalStorageService;
-
 @RestController
 @RequestMapping("/api/admin")
 @RequiredArgsConstructor
 @Slf4j
 public class AdminController {
 
-    private final TemplateService templateService;
+    private final ProjectService projectService;
+    private final ProjectGeneratorService projectGeneratorService;
     private final RecruiterUserRepository recruiterUserRepository;
     private final PasswordEncoder passwordEncoder;
     private final LocalStorageService localStorageService;
 
-    // ══════════════════════════════════════════════════════════════
-    //  TEMPLATE ENDPOINTS
-    // ══════════════════════════════════════════════════════════════
+    // ─── PROJECTS (Formerly Templates) ────────────────────────────────────────────────
 
-    @PostMapping(value = "/templates/{id}/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Mono<ApiResponse<Map<String, String>>> uploadTemplateFiles(
+    @PostMapping(value = "/projects/{id}/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Mono<ApiResponse<Map<String, String>>> uploadProjectFiles(
             @PathVariable String id,
             @RequestPart("file") org.springframework.http.codec.multipart.FilePart file) {
         return localStorageService.saveProjectZip(id, file)
                 .flatMap(key ->
-                    templateService.getTemplateById(id)
+                    projectService.getProjectById(id, true, null)
                         .flatMap(existing -> {
                             existing.setS3Key(key);
-                            return templateService.saveTemplate(existing);
+                            return projectService.saveProject(existing);
                         })
                         .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
                 );
     }
 
-    @GetMapping("/templates/{id}/files-tree")
-    public Mono<ApiResponse<List<String>>> getTemplateFilesTree(@PathVariable String id) {
+    @GetMapping("/projects/{id}/files-tree")
+    public Mono<ApiResponse<List<String>>> getProjectFilesTree(@PathVariable String id) {
         String key = "projects/" + id + ".zip";
         List<String> tree = localStorageService.getZipFileTree(key);
         return Mono.just(ApiResponse.success("File tree retrieved", tree));
     }
 
-    
-    @GetMapping("/templates/{id}/file-content")
-    public Mono<ApiResponse<String>> getTemplateFileContent(
+    @PostMapping("/projects/generate")
+    public Mono<ApiResponse<Project>> generateProject(@RequestBody Map<String, String> request) {
+        String description = request.get("description");
+        String dockerImage = request.get("dockerImage");
+        String difficulty = request.get("difficulty");
+        String category = request.get("category");
+        String language = request.get("language");
+        // isPublic = true, ownerId = null for Admins
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null)
+                .map(ApiResponse::success);
+    }
+
+    @GetMapping("/projects/{id}/file-content")
+    public Mono<ApiResponse<String>> getProjectFileContent(
             @PathVariable String id,
             @RequestParam String path) {
         String key = "projects/" + id + ".zip";
@@ -69,112 +79,114 @@ public class AdminController {
         }
         return Mono.just(ApiResponse.success("File content", content));
     }
-@GetMapping("/templates")
-    public Flux<Template> listAllTemplates() {
-        return templateService.getAllTemplatesIncludingInactive();
+
+    @GetMapping("/projects")
+    public Flux<Project> listAllProjects() {
+        return projectService.getAdminTemplatesIncludingInactive();
     }
 
-    @GetMapping("/templates/{id}")
-    public Mono<Template> getTemplate(@PathVariable String id) {
-        return templateService.getTemplateById(id);
+    @GetMapping("/projects/{id}")
+    public Mono<Project> getProject(@PathVariable String id) {
+        return projectService.getProjectById(id, true, null);
     }
 
-    @PostMapping("/templates")
+    @PostMapping("/projects")
     @ResponseStatus(HttpStatus.CREATED)
-    public Mono<ApiResponse<Template>> createTemplate(@RequestBody Template template) {
-        if (template.getId() == null || template.getId().isBlank()) {
-            template.setId(UUID.randomUUID().toString());
+    public Mono<ApiResponse<Project>> createProject(@RequestBody Project project) {
+        if (project.getId() == null || project.getId().isBlank()) {
+            project.setId(UUID.randomUUID().toString());
         }
-
-        if (template.getTestCases() == null) template.setTestCases(new HashMap<>());
-        if (template.getTags()      == null) template.setTags(new ArrayList<>());
-        template.setActive(true);
-        log.info("Admin creating template: {}", template.getName());
-        return templateService.saveTemplate(template)
-                .map(saved -> ApiResponse.success("Template created", saved));
+        if (project.getTestCases() == null) project.setTestCases(new HashMap<>());
+        if (project.getTags()      == null) project.setTags(new ArrayList<>());
+        
+        project.setPublic(true);
+        project.setOwnerId(null);
+        
+        log.info("Admin creating public project: {}", project.getName());
+        return projectService.saveProject(project)
+                .map(saved -> ApiResponse.success("Project created", saved));
     }
 
-    @PutMapping("/templates/{id}")
-    public Mono<ApiResponse<Template>> updateTemplate(
+    @PutMapping("/projects/{id}")
+    public Mono<ApiResponse<Project>> updateProject(
             @PathVariable String id,
-            @RequestBody Template template) {
-        return templateService.getTemplateById(id)
+            @RequestBody Project project) {
+        return projectService.getProjectById(id, true, null)
                 .flatMap(existing -> {
-                    if (template.getName()            != null) existing.setName(template.getName());
-                    if (template.getDescription()     != null) existing.setDescription(template.getDescription());
-                    if (template.getReadme()          != null) existing.setReadme(template.getReadme());
-                    if (template.getDifficulty()      != null) existing.setDifficulty(template.getDifficulty());
-                    if (template.getTags()            != null) existing.setTags(template.getTags());
-                    if (template.getLanguage()        != null) existing.setLanguage(template.getLanguage());
-                    if (template.getCategory()        != null) existing.setCategory(template.getCategory());
-                    if (template.getS3Key()           != null) existing.setS3Key(template.getS3Key());
-                    if (template.getTestCases()       != null) existing.setTestCases(template.getTestCases());
-                    if (template.getDockerImage()     != null) existing.setDockerImage(template.getDockerImage());
-                    if (template.getStartCommand()    != null) existing.setStartCommand(template.getStartCommand());
-                    if (template.getEstimatedMinutes() > 0)   existing.setEstimatedMinutes(template.getEstimatedMinutes());
-                    if (template.getOrder()           >= 0)   existing.setOrder(template.getOrder());
-                    existing.setActive(template.isActive());
-                    return templateService.saveTemplate(existing);
+                    if (project.getName()            != null) existing.setName(project.getName());
+                    if (project.getDescription()     != null) existing.setDescription(project.getDescription());
+                    if (project.getReadme()          != null) existing.setReadme(project.getReadme());
+                    if (project.getDifficulty()      != null) existing.setDifficulty(project.getDifficulty());
+                    if (project.getTags()            != null) existing.setTags(project.getTags());
+                    if (project.getLanguage()        != null) existing.setLanguage(project.getLanguage());
+                    if (project.getCategory()        != null) existing.setCategory(project.getCategory());
+                    if (project.getS3Key()           != null) existing.setS3Key(project.getS3Key());
+                    if (project.getTestCases()       != null) existing.setTestCases(project.getTestCases());
+                    if (project.getDockerImage()     != null) existing.setDockerImage(project.getDockerImage());
+                    if (project.getStartCommand()    != null) existing.setStartCommand(project.getStartCommand());
+                    if (project.getEstimatedMinutes() > 0)    existing.setEstimatedMinutes(project.getEstimatedMinutes());
+                    if (project.getOrder()           >= 0)    existing.setOrder(project.getOrder());
+                    if (project.getStatus()          != null) existing.setStatus(project.getStatus());
+                    return projectService.saveProject(existing);
                 })
-                .map(saved -> ApiResponse.success("Template updated", saved));
+                .map(saved -> ApiResponse.success("Project updated", saved));
     }
 
-    @PatchMapping("/templates/{id}/toggle")
-    public Mono<ApiResponse<Template>> toggleActive(@PathVariable String id) {
-        return templateService.getTemplateById(id)
-                .flatMap(t -> { t.setActive(!t.isActive()); return templateService.saveTemplate(t); })
-                .map(t -> ApiResponse.success(t.isActive() ? "Template published" : "Template unpublished", t));
+    @PatchMapping("/projects/{id}/toggle")
+    public Mono<ApiResponse<Project>> toggleActive(@PathVariable String id) {
+        return projectService.getProjectById(id, true, null)
+                .flatMap(p -> { 
+                    p.setStatus(p.getStatus().equals("ACTIVE") ? "ARCHIVED" : "ACTIVE"); 
+                    return projectService.saveProject(p); 
+                })
+                .map(p -> ApiResponse.success("Project status toggled", p));
     }
 
-    @DeleteMapping("/templates/{id}")
-    public Mono<ApiResponse<Void>> deleteTemplate(@PathVariable String id) {
-        return templateService.deleteTemplate(id)
-                .thenReturn(ApiResponse.<Void>success("Template deleted", null));
+    @DeleteMapping("/projects/{id}")
+    public Mono<ApiResponse<Void>> deleteProject(@PathVariable String id) {
+        return projectService.deleteProject(id, true, null)
+                .thenReturn(ApiResponse.<Void>success("Project deleted", null));
     }
 
-    @PutMapping("/templates/{id}/testcases/{tcId}")
-    public Mono<ApiResponse<Template>> upsertTestCase(
+    @PutMapping("/projects/{id}/testcases/{tcId}")
+    public Mono<ApiResponse<Project>> upsertTestCase(
             @PathVariable String id, @PathVariable String tcId,
             @RequestBody Map<String, Object> testCase) {
-        return templateService.getTemplateById(id)
-                .flatMap(t -> {
-                    Map<String, Object> tcs = t.getTestCases();
+        return projectService.getProjectById(id, true, null)
+                .flatMap(p -> {
+                    Map<String, Object> tcs = p.getTestCases();
                     if (tcs == null) tcs = new HashMap<>();
                     testCase.put("id", tcId);
                     tcs.put(tcId, testCase);
-                    t.setTestCases(tcs);
-                    return templateService.saveTemplate(t);
+                    p.setTestCases(tcs);
+                    return projectService.saveProject(p);
                 })
                 .map(saved -> ApiResponse.success("Test case saved", saved));
     }
 
-    @DeleteMapping("/templates/{id}/testcases/{tcId}")
-    public Mono<ApiResponse<Template>> deleteTestCase(
+    @DeleteMapping("/projects/{id}/testcases/{tcId}")
+    public Mono<ApiResponse<Project>> deleteTestCase(
             @PathVariable String id, @PathVariable String tcId) {
-        return templateService.getTemplateById(id)
-                .flatMap(t -> {
-                    if (t.getTestCases() != null) t.getTestCases().remove(tcId);
-                    return templateService.saveTemplate(t);
+        return projectService.getProjectById(id, true, null)
+                .flatMap(p -> {
+                    if (p.getTestCases() != null) p.getTestCases().remove(tcId);
+                    return projectService.saveProject(p);
                 })
                 .map(saved -> ApiResponse.success("Test case deleted", saved));
     }
 
-    // ══════════════════════════════════════════════════════════════
-    //  RECRUITER ENDPOINTS
-    // ══════════════════════════════════════════════════════════════
+    // ─── RECRUITER ENDPOINTS ────────────────────────────────────────────────────────
 
     public record CreateRecruiterRequest(
             String name, String companyEmail, String password,
             String companyName, String companyWebsite) {}
 
-    /** List all recruiters (password hash stripped) */
     @GetMapping("/recruiters")
     public Flux<RecruiterUser> listRecruiters() {
         return recruiterUserRepository.findAll()
                 .map(r -> { r.setPasswordHash(null); return r; });
     }
 
-    /** Admin creates a recruiter account directly */
     @PostMapping("/recruiters")
     @ResponseStatus(HttpStatus.CREATED)
     public Mono<ApiResponse<RecruiterUser>> createRecruiter(
@@ -200,7 +212,6 @@ public class AdminController {
                 .map(saved -> { saved.setPasswordHash(null); return ApiResponse.success("Recruiter created", saved); });
     }
 
-    /** Delete a recruiter */
     @DeleteMapping("/recruiters/{id}")
     public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id) {
         return recruiterUserRepository.deleteById(id)

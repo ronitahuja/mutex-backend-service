@@ -5,8 +5,8 @@ import com.mutex.common.exception.ApiException;
 import com.mutex.execution.model.ExecutionResult;
 import com.mutex.execution.model.TestCase;
 import com.mutex.execution.model.TestSuite;
-import com.mutex.project.model.Project;
-import com.mutex.project.repository.ProjectRepository;
+import com.mutex.project.model.ProjectSession;
+import com.mutex.project.repository.ProjectSessionRepository;
 import com.mutex.terminal.service.DockerTerminalService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -23,17 +23,17 @@ import java.util.Map;
 @RequiredArgsConstructor
 @Slf4j
 public class TestCaseExecutionService {
-    private final ProjectRepository projectRepository;
+    private final ProjectSessionRepository projectSessionRepository;
     private final DockerTerminalService dockerTerminalService;
     private final ObjectMapper objectMapper;
 
-    public Mono<ExecutionResult> executeTests(String projectId, String userId) {
-        return projectRepository.findById(projectId)
-            .switchIfEmpty(Mono.error(ApiException.notFound("Project not found")))
-            .flatMap(project -> {
-                if (project.getTestCases() == null || project.getTestCases().isEmpty()) {
+    public Mono<ExecutionResult> executeTests(String sessionId, String userId) {
+        return projectSessionRepository.findById(sessionId)
+            .switchIfEmpty(Mono.error(ApiException.notFound("Project Session not found")))
+            .flatMap(session -> {
+                if (session.getTestCases() == null || session.getTestCases().isEmpty()) {
                     return Mono.just(ExecutionResult.builder()
-                        .projectId(projectId)
+                        .projectId(sessionId)
                         .userId(userId)
                         .results(List.of())
                         .totalTests(0)
@@ -43,10 +43,10 @@ public class TestCaseExecutionService {
                         .build());
                 }
 
-                TestSuite suite = parseTestSuite(project.getTestCases());
+                TestSuite suite = parseTestSuite(session.getTestCases());
                 if (suite == null || suite.getTests() == null || suite.getTests().isEmpty()) {
                     return Mono.just(ExecutionResult.builder()
-                        .projectId(projectId)
+                        .projectId(sessionId)
                         .userId(userId)
                         .results(List.of())
                         .totalTests(0)
@@ -58,18 +58,18 @@ public class TestCaseExecutionService {
 
                 long startTime = System.currentTimeMillis();
                 return dockerTerminalService.createAndStartContainer(
-                        projectId + "-test", userId, project.getDockerImage(), project.getS3Key())
-                    .flatMap(session ->
-                        startProjectInContainer(session.getContainerId(), project)
+                        sessionId + "-test", userId, session.getDockerImage(), session.getS3Key())
+                    .flatMap(containerSession ->
+                        startProjectInContainer(containerSession.getContainerId(), session)
                             .then(Flux.fromIterable(suite.getTests())
                                 // Execute tests sequentially
-                                .concatMap(tc -> runTestCase(tc, session.getContainerId()))
+                                .concatMap(tc -> runTestCase(tc, containerSession.getContainerId()))
                                 .collectList()
                                 .flatMap(results -> {
                                     long elapsed = System.currentTimeMillis() - startTime;
                                     int passed = (int) results.stream().filter(ExecutionResult.TestCaseResult::isPassed).count();
                                     ExecutionResult result = ExecutionResult.builder()
-                                        .projectId(projectId)
+                                        .projectId(sessionId)
                                         .userId(userId)
                                         .results(results)
                                         .totalTests(results.size())
@@ -77,28 +77,28 @@ public class TestCaseExecutionService {
                                         .failedTests(results.size() - passed)
                                         .executionTimeMs(elapsed)
                                         .build();
-                                    return dockerTerminalService.stopContainer(session.getContainerId())
-                                        .then(dockerTerminalService.removeContainer(session.getContainerId()))
+                                    return dockerTerminalService.stopContainer(containerSession.getContainerId())
+                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
                                         .thenReturn(result);
                                 })
                             )
                             // Make sure container is cleaned up even if error occurs
                             .onErrorResume(e -> {
                                 log.error("Execution error: ", e);
-                                return dockerTerminalService.stopContainer(session.getContainerId())
-                                        .then(dockerTerminalService.removeContainer(session.getContainerId()))
+                                return dockerTerminalService.stopContainer(containerSession.getContainerId())
+                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
                                         .then(Mono.error(e));
                             })
                     );
             });
     }
 
-    private Mono<Void> startProjectInContainer(String containerId, Project project) {
-        if (project.getStartCommand() == null || project.getStartCommand().isEmpty()) {
+    private Mono<Void> startProjectInContainer(String containerId, ProjectSession session) {
+        if (session.getStartCommand() == null || session.getStartCommand().isEmpty()) {
             return Mono.empty();
         }
         // Run command in background and wait a bit for server to spin up
-        return dockerTerminalService.execCommand(containerId, project.getStartCommand() + " &")
+        return dockerTerminalService.execCommand(containerId, session.getStartCommand() + " &")
             .then(Mono.delay(Duration.ofSeconds(3)))
             .then();
     }
@@ -106,7 +106,7 @@ public class TestCaseExecutionService {
     private Mono<ExecutionResult.TestCaseResult> runTestCase(TestCase testCase, String containerId) {
         long start = System.currentTimeMillis();
         String type = testCase.getType() != null ? testCase.getType() : "command";
-        return switch (type.toLowerCase()) {
+        Mono<ExecutionResult.TestCaseResult> resultMono = switch (type.toLowerCase()) {
             case "http" -> runHttpTest(testCase, containerId);
             case "file_exists", "file exists" -> runFileExistsTest(testCase, containerId);
             case "command" -> runCommandTest(testCase, containerId);
@@ -118,6 +118,15 @@ public class TestCaseExecutionService {
                 .executionTimeMs(System.currentTimeMillis() - start)
                 .build());
         };
+
+        return resultMono.map(res -> {
+            res.setPublic(testCase.isPublic());
+            if (!testCase.isPublic()) {
+                res.setTestName("Hidden Test Case");
+                res.setMessage(res.isPassed() ? "Hidden test case passed" : "Hidden test case failed");
+            }
+            return res;
+        });
     }
 
     private Mono<ExecutionResult.TestCaseResult> runHttpTest(TestCase testCase, String containerId) {

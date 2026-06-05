@@ -15,22 +15,36 @@ import java.util.Map;
 public class Project {
     @Id
     private String id;
-    private String userId; // practice user or recruiter
-    private String userRole; // PRACTICE or RECRUITER
-    private String templateId; // null if empty project
+    
+    // Ownership and Visibility
+    @Builder.Default
+    private boolean isPublic = true; // true for Admin templates, false for Recruiter projects
+    private String ownerId; // null for Admin, recruiterId for Recruiters
+    
+    // Core details
     private String name;
     private String description;
-    private String s3Key; // AWS S3 key for the project's base code (from template)
-    private Map<String, Object> testCases;
-    private String dockerImage;
-    private String startCommand;
+    private String readme;
+    private String difficulty; // EASY, MEDIUM, HARD
+    private List<String> tags; // ["frontend", "react", "javascript"]
+    private String language;
+    private String category; // frontend, backend, fullstack
+    private String s3Key; // AWS S3 key for the uploaded zip file
+    
+    // Execution details
+    private Map<String, Object> testCases; // JSON test cases
+    private String dockerImage; // e.g. node:20-alpine
+    private String startCommand; // e.g. npm start
+    private int estimatedMinutes;
+    
+    // Metadata
     @Builder.Default
-    private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED
-    @Builder.Default
-    private long elapsedSeconds = 0; // timer
+    private String status = "ACTIVE"; // DRAFT, ACTIVE, ARCHIVED (primarily for recruiters)
+    private String thumbnailUrl;
+    private int order; // for display ordering
+    
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();
     @Builder.Default
     private LocalDateTime updatedAt = LocalDateTime.now();
-    private LocalDateTime submittedAt;
 }

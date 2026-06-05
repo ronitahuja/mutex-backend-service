@@ -19,5 +19,7 @@ public class TestCase {
     private String path; // for file_exists
     private String command; // for command type
     private Integer expectedExitCode;
+    @Builder.Default
+    private boolean isPublic = true;
     private Integer timeoutSeconds;
 }

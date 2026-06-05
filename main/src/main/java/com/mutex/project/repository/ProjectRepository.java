@@ -8,7 +8,11 @@ import reactor.core.publisher.Mono;
 
 @Repository
 public interface ProjectRepository extends ReactiveMongoRepository<Project, String> {
-    Flux<Project> findByUserId(String userId);
-    Flux<Project> findByUserIdAndStatus(String userId, String status);
-    Mono<Long> countByUserId(String userId);
+    Flux<Project> findByIsPublicTrueAndStatus(String status);
+    Flux<Project> findByIsPublicTrueAndCategoryAndStatus(String category, String status);
+    Flux<Project> findByIsPublicTrueAndLanguageAndStatus(String language, String status);
+    Flux<Project> findByIsPublicTrueAndCategoryAndLanguageAndStatus(String category, String language, String status);
+    
+    Flux<Project> findByOwnerId(String ownerId);
+    Mono<Project> findByIdAndOwnerId(String id, String ownerId);
 }

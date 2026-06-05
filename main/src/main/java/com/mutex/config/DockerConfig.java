@@ -15,7 +15,7 @@ public class DockerConfig {
 
     @Bean
     public DockerClient dockerClient() {
-        DockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder()
+        String osName = System.getProperty("os.name").toLowerCase(); String dockerHost = osName.contains("win") ? "npipe:////./pipe/docker_engine" : "unix:///var/run/docker.sock"; DockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder().withDockerHost(dockerHost)
             .build();
 
         DockerHttpClient httpClient = new ApacheDockerHttpClient.Builder()

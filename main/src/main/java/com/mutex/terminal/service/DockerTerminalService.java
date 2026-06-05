@@ -37,7 +37,7 @@ import java.io.IOException;
 @RequiredArgsConstructor
 @Slf4j
 public class DockerTerminalService {
-    private final DockerClient dockerClient;
+    public final DockerClient dockerClient;
     private final TerminalSessionRepository terminalSessionRepository;
     private final LocalStorageService localStorageService;
 
