@@ -1,0 +1,15 @@
+package com.mutex.ai.model;
+
+import lombok.*;
+import java.util.List;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class CodeChunk {
+    private String filePath;
+    private int chunkIndex;
+    private String content;
+    private List<Double> embedding; // stored in Redis as JSON
+}

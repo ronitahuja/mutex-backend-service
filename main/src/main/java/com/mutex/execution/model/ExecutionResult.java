@@ -1,0 +1,30 @@
+package com.mutex.execution.model;
+
+import lombok.*;
+import java.util.List;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class ExecutionResult {
+    private String projectId;
+    private String userId;
+    private List<TestCaseResult> results;
+    private int totalTests;
+    private int passedTests;
+    private int failedTests;
+    private long executionTimeMs;
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TestCaseResult {
+        private String testId;
+        private String testName;
+        private boolean passed;
+        private String message;
+        private long executionTimeMs;
+    }
+}

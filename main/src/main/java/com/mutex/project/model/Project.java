@@ -1,0 +1,36 @@
+package com.mutex.project.model;
+
+import lombok.*;
+import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.mapping.Document;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+@Document(collection = "projects")
+public class Project {
+    @Id
+    private String id;
+    private String userId; // practice user or recruiter
+    private String userRole; // PRACTICE or RECRUITER
+    private String templateId; // null if empty project
+    private String name;
+    private String description;
+    private String s3Key; // AWS S3 key for the project's base code (from template)
+    private Map<String, Object> testCases;
+    private String dockerImage;
+    private String startCommand;
+    @Builder.Default
+    private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED
+    @Builder.Default
+    private long elapsedSeconds = 0; // timer
+    @Builder.Default
+    private LocalDateTime createdAt = LocalDateTime.now();
+    @Builder.Default
+    private LocalDateTime updatedAt = LocalDateTime.now();
+    private LocalDateTime submittedAt;
+}
