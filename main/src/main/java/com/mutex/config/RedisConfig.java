@@ -18,11 +18,11 @@ public class RedisConfig {
             ObjectMapper objectMapper) {
         StringRedisSerializer keySerializer = new StringRedisSerializer();
         Jackson2JsonRedisSerializer<Object> valueSerializer =
-            new Jackson2JsonRedisSerializer<>(objectMapper, Object.class);
+                new Jackson2JsonRedisSerializer<>(objectMapper, Object.class);
         RedisSerializationContext<String, Object> context = RedisSerializationContext
-            .<String, Object>newSerializationContext(keySerializer)
-            .value(valueSerializer)
-            .build();
+                .<String, Object>newSerializationContext(keySerializer)
+                .value(valueSerializer)
+                .build();
         return new ReactiveRedisTemplate<>(factory, context);
     }
 }

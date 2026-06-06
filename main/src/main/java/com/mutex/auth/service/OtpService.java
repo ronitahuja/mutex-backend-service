@@ -9,6 +9,7 @@ import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+
 import java.security.SecureRandom;
 import java.time.Duration;
 
@@ -16,11 +17,9 @@ import java.time.Duration;
 @RequiredArgsConstructor
 @Slf4j
 public class OtpService {
+    private static final SecureRandom random = new SecureRandom();
     private final ReactiveRedisTemplate<String, Object> redisTemplate;
     private final JavaMailSender mailSender;
-
-    private static final SecureRandom random = new SecureRandom();
-
     @Value("${otp.expiry-minutes:10}")
     private int otpExpiryMinutes;
 
@@ -40,23 +39,23 @@ public class OtpService {
         String key = "otp:" + purpose + ":" + email;
         log.info("Sending OTP to {} for purpose: {}", email, purpose);
         return redisTemplate.opsForValue()
-            .set(key, otp, Duration.ofMinutes(otpExpiryMinutes))
-            .then(Mono.fromRunnable(() -> sendEmail(email, otp, purpose))
-                .subscribeOn(Schedulers.boundedElastic()))
-            .then();
+                .set(key, otp, Duration.ofMinutes(otpExpiryMinutes))
+                .then(Mono.fromRunnable(() -> sendEmail(email, otp, purpose))
+                        .subscribeOn(Schedulers.boundedElastic()))
+                .then();
     }
 
     public Mono<Boolean> verifyOtp(String email, String otp, String purpose) {
         String key = "otp:" + purpose + ":" + email;
         return redisTemplate.opsForValue().get(key)
-            .map(storedOtp -> storedOtp.toString().equals(otp))
-            .defaultIfEmpty(false)
-            .flatMap(valid -> {
-                if (valid) {
-                    return redisTemplate.delete(key).thenReturn(true);
-                }
-                return Mono.just(false);
-            });
+                .map(storedOtp -> storedOtp.toString().equals(otp))
+                .defaultIfEmpty(false)
+                .flatMap(valid -> {
+                    if (valid) {
+                        return redisTemplate.delete(key).thenReturn(true);
+                    }
+                    return Mono.just(false);
+                });
     }
 
     public Mono<Void> sendProjectInvitation(String email, String projectId, String projectName) {
@@ -72,12 +71,12 @@ public class OtpService {
                 message.setTo(email);
                 message.setSubject("You're invited to a coding challenge: " + projectName);
                 message.setText(
-                    "Hello!\n\n" +
-                    "You have been invited to complete a coding challenge: " + projectName + ".\n\n" +
-                    "Please click the link below to start:\n" +
-                    "http://localhost:5173/interview/" + projectId + "\n\n" +
-                    "Good luck!\n\n" +
-                    "- Mutex Team"
+                        "Hello!\n\n" +
+                                "You have been invited to complete a coding challenge: " + projectName + ".\n\n" +
+                                "Please click the link below to start:\n" +
+                                "http://localhost:5173/interview/" + projectId + "\n\n" +
+                                "Good luck!\n\n" +
+                                "- Mutex Team"
                 );
                 mailSender.send(message);
                 log.info("Invitation email sent to {}", email);
@@ -100,10 +99,10 @@ public class OtpService {
             message.setTo(to);
             message.setSubject("Mutex - Your OTP for " + purpose);
             message.setText(
-                "Your OTP is: " + otp + "\n\n" +
-                "This OTP expires in " + otpExpiryMinutes + " minutes.\n\n" +
-                "Do not share this OTP with anyone.\n\n" +
-                "- Mutex Team"
+                    "Your OTP is: " + otp + "\n\n" +
+                            "This OTP expires in " + otpExpiryMinutes + " minutes.\n\n" +
+                            "Do not share this OTP with anyone.\n\n" +
+                            "- Mutex Team"
             );
             mailSender.send(message);
             log.info("OTP email sent to {}", to);

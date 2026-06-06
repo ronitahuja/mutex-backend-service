@@ -18,14 +18,14 @@ public class InterviewChat {
 
     @Id
     private String id;
-    
+
     private String templateId; // Recruiter's project ID
     private String candidateEmail;
-    
+
     private Sender sender;
     private String message;
     private Instant timestamp;
-    
+
     public enum Sender {
         RECRUITER,
         CANDIDATE

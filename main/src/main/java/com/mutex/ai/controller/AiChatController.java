@@ -43,7 +43,7 @@ public class AiChatController {
             @PathVariable String projectId,
             Authentication authentication) {
         return aiChatService.getHistory(projectId, authentication.getName())
-            .map(ApiResponse::success);
+                .map(ApiResponse::success);
     }
 
     @DeleteMapping("/{projectId}/history")
@@ -52,7 +52,7 @@ public class AiChatController {
             @PathVariable String projectId,
             Authentication authentication) {
         return aiChatService.clearHistory(projectId, authentication.getName())
-            .thenReturn(ApiResponse.<Void>successMessage("Chat history cleared"));
+                .thenReturn(ApiResponse.successMessage("Chat history cleared"));
     }
 
     @PostMapping("/{projectId}/index")
@@ -62,6 +62,6 @@ public class AiChatController {
             @RequestBody(required = false) IndexRequest request,
             Authentication authentication) {
         return codeIndexingService.indexProject(projectId)
-            .thenReturn(ApiResponse.<Void>successMessage("Project indexing started"));
+                .thenReturn(ApiResponse.successMessage("Project indexing started"));
     }
 }

@@ -28,7 +28,7 @@ public class AuthController {
     public Mono<ApiResponse<AuthResponse>> signupPractice(@Valid @RequestBody SignupPracticeRequest request) {
         log.info("Practice user signup: {}", request.email());
         return authService.signupPractice(request)
-            .map(resp -> ApiResponse.success("Registration successful", resp));
+                .map(resp -> ApiResponse.success("Registration successful", resp));
     }
 
     @PostMapping("/signup/recruiter")
@@ -37,21 +37,21 @@ public class AuthController {
     public Mono<ApiResponse<AuthResponse>> signupRecruiter(@Valid @RequestBody SignupRecruiterRequest request) {
         log.info("Recruiter signup: {}", request.companyEmail());
         return authService.signupRecruiter(request)
-            .map(resp -> ApiResponse.success("Registration successful", resp));
+                .map(resp -> ApiResponse.success("Registration successful", resp));
     }
 
     @PostMapping("/login/practice")
     @Operation(summary = "Login as practice user")
     public Mono<ApiResponse<LoginResponse>> loginPractice(@Valid @RequestBody LoginRequest request) {
         return authService.loginPractice(request)
-            .map(resp -> ApiResponse.success("Login successful", resp));
+                .map(resp -> ApiResponse.success("Login successful", resp));
     }
 
     @PostMapping("/login/recruiter")
     @Operation(summary = "Login as recruiter user")
     public Mono<ApiResponse<LoginResponse>> loginRecruiter(@Valid @RequestBody LoginRequest request) {
         return authService.loginRecruiter(request)
-            .map(resp -> ApiResponse.success("Login successful", resp));
+                .map(resp -> ApiResponse.success("Login successful", resp));
     }
 
     @PostMapping("/verify-email")
@@ -61,7 +61,7 @@ public class AuthController {
             @RequestParam String otp,
             @RequestParam(defaultValue = "PRACTICE") String role) {
         return authService.verifyEmail(email, otp, role)
-            .map(resp -> ApiResponse.success("Email verified. Welcome to Mutex!", resp));
+                .map(resp -> ApiResponse.success("Email verified. Welcome to Mutex!", resp));
     }
 
     @PostMapping("/resend-otp")
@@ -70,7 +70,7 @@ public class AuthController {
             @RequestParam String email,
             @RequestParam(defaultValue = "PRACTICE") String role) {
         return authService.resendOtp(email, role)
-            .map(resp -> ApiResponse.success("OTP sent", resp));
+                .map(resp -> ApiResponse.success("OTP sent", resp));
     }
 
     @PostMapping("/send-candidate-otp")
@@ -79,7 +79,7 @@ public class AuthController {
             @RequestParam String email,
             @RequestParam String projectId) {
         return authService.sendCandidateOtp(email, projectId)
-            .map(resp -> ApiResponse.success("OTP sent", resp));
+                .map(resp -> ApiResponse.success("OTP sent", resp));
     }
 
     @PostMapping("/login/candidate")
@@ -89,7 +89,7 @@ public class AuthController {
             @RequestParam String otp,
             @RequestParam String projectId) {
         return authService.loginCandidate(email, otp, projectId)
-            .map(resp -> ApiResponse.success("Login successful. Interview session started.", resp));
+                .map(resp -> ApiResponse.success("Login successful. Interview session started.", resp));
     }
 
     @GetMapping("/me")
@@ -97,10 +97,10 @@ public class AuthController {
     public Mono<ApiResponse<Object>> getCurrentUser(Authentication authentication) {
         String userId = authentication.getName();
         String role = authentication.getAuthorities().stream()
-            .findFirst()
-            .map(a -> a.getAuthority().replace("ROLE_", ""))
-            .orElse("PRACTICE");
+                .findFirst()
+                .map(a -> a.getAuthority().replace("ROLE_", ""))
+                .orElse("PRACTICE");
         return authService.getCurrentUser(userId, role)
-            .map(user -> ApiResponse.success(user));
+                .map(user -> ApiResponse.success(user));
     }
 }

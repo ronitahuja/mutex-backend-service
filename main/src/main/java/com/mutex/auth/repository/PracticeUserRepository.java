@@ -8,5 +8,6 @@ import reactor.core.publisher.Mono;
 @Repository
 public interface PracticeUserRepository extends ReactiveMongoRepository<PracticeUser, String> {
     Mono<PracticeUser> findByEmail(String email);
+
     Mono<Boolean> existsByEmail(String email);
 }

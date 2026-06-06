@@ -21,8 +21,8 @@ public class ScreenRecordingService {
         String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
         String s3Key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
         // The frontend will POST to this URL with the webm blob as multipart
-        String url = "/api/recruiter/recordings/upload?projectId=" + projectId 
-                   + "&userEmail=" + userEmail + "&chunkId=" + chunkId;
+        String url = "/api/recruiter/recordings/upload?projectId=" + projectId
+                + "&userEmail=" + userEmail + "&chunkId=" + chunkId;
         return Mono.just(Map.of("uploadUrl", url, "s3Key", s3Key));
     }
 
@@ -34,17 +34,17 @@ public class ScreenRecordingService {
 
     public Mono<ScreenRecording> completeRecording(String projectId, String userEmail) {
         return screenRecordingRepository
-            .findByRecruiterProjectIdAndUserEmailAndStatus(projectId, userEmail, "RECORDING")
-            .switchIfEmpty(Mono.error(ApiException.notFound("Active recording not found")))
-            .flatMap(recording -> {
-                recording.setStatus("COMPLETED");
-                recording.setCompletedAt(LocalDateTime.now());
-                if (recording.getStartedAt() != null) {
-                    recording.setDurationSeconds(
-                        java.time.Duration.between(recording.getStartedAt(), recording.getCompletedAt()).getSeconds()
-                    );
-                }
-                return screenRecordingRepository.save(recording);
-            });
+                .findByRecruiterProjectIdAndUserEmailAndStatus(projectId, userEmail, "RECORDING")
+                .switchIfEmpty(Mono.error(ApiException.notFound("Active recording not found")))
+                .flatMap(recording -> {
+                    recording.setStatus("COMPLETED");
+                    recording.setCompletedAt(LocalDateTime.now());
+                    if (recording.getStartedAt() != null) {
+                        recording.setDurationSeconds(
+                                java.time.Duration.between(recording.getStartedAt(), recording.getCompletedAt()).getSeconds()
+                        );
+                    }
+                    return screenRecordingRepository.save(recording);
+                });
     }
 }

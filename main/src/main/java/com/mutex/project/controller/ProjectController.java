@@ -1,17 +1,13 @@
 package com.mutex.project.controller;
 
-import com.mutex.common.exception.ApiException;
 import com.mutex.common.dto.ApiResponse;
+import com.mutex.common.exception.ApiException;
+import com.mutex.config.LocalStorageService;
+import com.mutex.execution.model.ExecutionResult;
 import com.mutex.project.dto.CreateProjectRequest;
 import com.mutex.project.dto.FileContentRequest;
 import com.mutex.project.dto.ProjectResponse;
-import com.mutex.execution.model.ExecutionResult;
 import com.mutex.project.model.Project;
-import com.mutex.config.LocalStorageService;
-import org.springframework.core.io.InputStreamResource;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
 import com.mutex.project.service.ProjectService;
 import com.mutex.project.service.ProjectSessionService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -20,7 +16,11 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.InputStreamResource;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
@@ -52,7 +52,7 @@ public class ProjectController {
     @Operation(summary = "Get template by ID")
     public Mono<ApiResponse<Project>> getTemplate(@PathVariable String id) {
         return projectService.getPublicProjectById(id)
-            .map(ApiResponse::success);
+                .map(ApiResponse::success);
     }
 
     // =================== Practice project session endpoints ===================
@@ -65,11 +65,11 @@ public class ProjectController {
             Authentication authentication) {
         String userId = authentication.getName();
         String role = authentication.getAuthorities().stream()
-            .findFirst()
-            .map(a -> a.getAuthority().replace("ROLE_", ""))
-            .orElse("PRACTICE");
+                .findFirst()
+                .map(a -> a.getAuthority().replace("ROLE_", ""))
+                .orElse("PRACTICE");
         return projectSessionService.createProjectSession(request, userId, role)
-            .map(p -> ApiResponse.success("Project session created", p));
+                .map(p -> ApiResponse.success("Project session created", p));
     }
 
     @GetMapping("/api/practice/projects")
@@ -84,7 +84,7 @@ public class ProjectController {
             @PathVariable String id,
             Authentication authentication) {
         return projectSessionService.getProjectSessionById(id, authentication.getName())
-            .map(ApiResponse::success);
+                .map(ApiResponse::success);
     }
 
     @PutMapping("/api/practice/projects/{id}/files/content")
@@ -95,7 +95,7 @@ public class ProjectController {
             @Valid @RequestBody FileContentRequest request,
             Authentication authentication) {
         return projectSessionService.updateFileContent(id, path, request, authentication.getName())
-            .map(p -> ApiResponse.success("File updated", p));
+                .map(p -> ApiResponse.success("File updated", p));
     }
 
     @GetMapping("/api/practice/projects/{id}/files/content")
@@ -106,7 +106,7 @@ public class ProjectController {
             Authentication authentication) {
         log.info("Requesting file content for path: {}", path);
         return projectSessionService.getFileContent(id, path, authentication.getName())
-            .map(content -> ApiResponse.success("File content", content));
+                .map(content -> ApiResponse.success("File content", content));
     }
 
     @GetMapping("/api/practice/projects/{id}/tree")
@@ -115,7 +115,7 @@ public class ProjectController {
             @PathVariable String id,
             Authentication authentication) {
         return projectSessionService.getFileTree(id, authentication.getName())
-            .map(tree -> ApiResponse.success("File tree", tree));
+                .map(tree -> ApiResponse.success("File tree", tree));
     }
 
     @GetMapping("/api/practice/projects/{id}/download")
@@ -124,20 +124,20 @@ public class ProjectController {
             @PathVariable String id,
             Authentication authentication) {
         return projectSessionService.getProjectSessionById(id, authentication.getName())
-            .map(p -> {
-                if (p.s3Key() == null) {
-                    throw ApiException.notFound("No S3 key for this project");
-                }
-                try {
-                    InputStreamResource resource = new InputStreamResource(localStorageService.getFileStream(p.s3Key()));
-                    return ResponseEntity.ok()
-                            .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + id + ".zip\"")
-                            .contentType(MediaType.parseMediaType("application/zip"))
-                            .body(resource);
-                } catch (Exception e) {
-                    throw ApiException.internalError("Failed to read project zip file");
-                }
-            });
+                .map(p -> {
+                    if (p.s3Key() == null) {
+                        throw ApiException.notFound("No S3 key for this project");
+                    }
+                    try {
+                        InputStreamResource resource = new InputStreamResource(localStorageService.getFileStream(p.s3Key()));
+                        return ResponseEntity.ok()
+                                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + id + ".zip\"")
+                                .contentType(MediaType.parseMediaType("application/zip"))
+                                .body(resource);
+                    } catch (Exception e) {
+                        throw ApiException.internalError("Failed to read project zip file");
+                    }
+                });
     }
 
     @PostMapping("/api/practice/projects/{id}/submit")
@@ -146,8 +146,8 @@ public class ProjectController {
             @PathVariable String id,
             Authentication authentication) {
         return projectSessionService.submitProjectSession(id, authentication.getName())
-            .then(testCaseExecutionService.executeTests(id, authentication.getName()))
-            .map(result -> ApiResponse.success("Project submitted", result));
+                .then(testCaseExecutionService.executeTests(id, authentication.getName()))
+                .map(result -> ApiResponse.success("Project submitted", result));
     }
 
     @PutMapping("/api/practice/projects/{id}/timer")
@@ -158,6 +158,6 @@ public class ProjectController {
             Authentication authentication) {
         long elapsed = body.getOrDefault("elapsedSeconds", 0L);
         return projectSessionService.updateTimer(id, elapsed, authentication.getName())
-            .map(p -> ApiResponse.success("Timer updated", p));
+                .map(p -> ApiResponse.success("Timer updated", p));
     }
 }

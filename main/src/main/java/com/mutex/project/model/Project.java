@@ -1,8 +1,12 @@
 package com.mutex.project.model;
 
-import lombok.*;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.mapping.Document;
+
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -15,12 +19,12 @@ import java.util.Map;
 public class Project {
     @Id
     private String id;
-    
+
     // Ownership and Visibility
     @Builder.Default
     private boolean isPublic = true; // true for Admin templates, false for Recruiter projects
     private String ownerId; // null for Admin, recruiterId for Recruiters
-    
+
     // Core details
     private String name;
     private String description;
@@ -30,19 +34,19 @@ public class Project {
     private String language;
     private String category; // frontend, backend, fullstack
     private String s3Key; // AWS S3 key for the uploaded zip file
-    
+
     // Execution details
     private Map<String, Object> testCases; // JSON test cases
     private String dockerImage; // e.g. node:20-alpine
     private String startCommand; // e.g. npm start
     private int estimatedMinutes;
-    
+
     // Metadata
     @Builder.Default
     private String status = "ACTIVE"; // DRAFT, ACTIVE, ARCHIVED (primarily for recruiters)
     private String thumbnailUrl;
     private int order; // for display ordering
-    
+
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();
     @Builder.Default

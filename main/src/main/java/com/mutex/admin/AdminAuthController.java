@@ -25,41 +25,39 @@ public class AdminAuthController {
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
 
-    // ── DTOs ──────────────────────────────────────────────────────────────────
-    public record LoginRequest(String email, String password) {}
-    public record LoginResponse(String token, String id, String email, String name) {}
-    public record CreateAdminRequest(String email, String password, String name) {}
-
     // ── POST /api/admin/auth/login  (public) ──────────────────────────────────
     @PostMapping("/login")
     public Mono<ApiResponse<LoginResponse>> login(@RequestBody LoginRequest req) {
         return adminUserRepository.findByEmail(req.email())
-            .switchIfEmpty(Mono.error(ApiException.unauthorized("Invalid email or password")))
-            .flatMap(admin -> {
-                if (!passwordEncoder.matches(req.password(), admin.getPasswordHash())) {
-                    return Mono.<ApiResponse<LoginResponse>>error(
-                        ApiException.unauthorized("Invalid email or password"));
-                }
-                String token = jwtService.generateToken(admin.getId(), admin.getEmail(), "ADMIN");
-                LoginResponse resp = new LoginResponse(token, admin.getId(), admin.getEmail(), admin.getName());
-                log.info("Admin logged in: {}", admin.getEmail());
-                return Mono.just(ApiResponse.success("Login successful", resp));
-            });
+                .switchIfEmpty(Mono.error(ApiException.unauthorized("Invalid email or password")))
+                .flatMap(admin -> {
+                    if (!passwordEncoder.matches(req.password(), admin.getPasswordHash())) {
+                        return Mono.error(
+                                ApiException.unauthorized("Invalid email or password"));
+                    }
+                    String token = jwtService.generateToken(admin.getId(), admin.getEmail(), "ADMIN");
+                    LoginResponse resp = new LoginResponse(token, admin.getId(), admin.getEmail(), admin.getName());
+                    log.info("Admin logged in: {}", admin.getEmail());
+                    return Mono.just(ApiResponse.success("Login successful", resp));
+                });
     }
 
     // ── GET /api/admin/auth/me  (requires ADMIN JWT) ─────────────────────────
     @GetMapping("/me")
     public Mono<ApiResponse<AdminUser>> me(@AuthenticationPrincipal String adminId) {
         return adminUserRepository.findById(adminId)
-            .switchIfEmpty(Mono.error(ApiException.notFound("Admin not found")))
-            .map(a -> ApiResponse.success("ok", a));
+                .switchIfEmpty(Mono.error(ApiException.notFound("Admin not found")))
+                .map(a -> ApiResponse.success("ok", a));
     }
 
     // ── GET /api/admin/auth/users  (list all admins) ─────────────────────────
     @GetMapping("/users")
     public Flux<AdminUser> listAdmins() {
         return adminUserRepository.findAll()
-            .map(a -> { a.setPasswordHash(null); return a; }); // never leak hashes
+                .map(a -> {
+                    a.setPasswordHash(null);
+                    return a;
+                }); // never leak hashes
     }
 
     // ── POST /api/admin/auth/users  (add new admin — existing admin only) ────
@@ -69,27 +67,27 @@ public class AdminAuthController {
             @RequestBody CreateAdminRequest req,
             @AuthenticationPrincipal String requesterId) {
         return adminUserRepository.findById(requesterId)
-            .switchIfEmpty(Mono.error(ApiException.unauthorized("Not an admin")))
-            .flatMap(requester ->
-                adminUserRepository.findByEmail(req.email())
-                    .flatMap(existing -> Mono.<AdminUser>error(
-                        ApiException.conflict("Email already registered as admin")))
-                    .switchIfEmpty(Mono.defer(() -> {
-                        AdminUser newAdmin = AdminUser.builder()
-                            .id(UUID.randomUUID().toString())
-                            .email(req.email())
-                            .passwordHash(passwordEncoder.encode(req.password()))
-                            .name(req.name() != null ? req.name() : req.email())
-                            .createdBy(requester.getEmail())
-                            .createdAt(LocalDateTime.now())
-                            .build();
-                        return adminUserRepository.save(newAdmin);
-                    }))
-            )
-            .map(saved -> {
-                saved.setPasswordHash(null);
-                return ApiResponse.success("Admin created", saved);
-            });
+                .switchIfEmpty(Mono.error(ApiException.unauthorized("Not an admin")))
+                .flatMap(requester ->
+                        adminUserRepository.findByEmail(req.email())
+                                .flatMap(existing -> Mono.<AdminUser>error(
+                                        ApiException.conflict("Email already registered as admin")))
+                                .switchIfEmpty(Mono.defer(() -> {
+                                    AdminUser newAdmin = AdminUser.builder()
+                                            .id(UUID.randomUUID().toString())
+                                            .email(req.email())
+                                            .passwordHash(passwordEncoder.encode(req.password()))
+                                            .name(req.name() != null ? req.name() : req.email())
+                                            .createdBy(requester.getEmail())
+                                            .createdAt(LocalDateTime.now())
+                                            .build();
+                                    return adminUserRepository.save(newAdmin);
+                                }))
+                )
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Admin created", saved);
+                });
     }
 
     // ── DELETE /api/admin/auth/users/{id}  (remove admin) ────────────────────
@@ -101,6 +99,16 @@ public class AdminAuthController {
             return Mono.error(ApiException.badRequest("You cannot remove yourself"));
         }
         return adminUserRepository.deleteById(id)
-            .thenReturn(ApiResponse.<Void>success("Admin removed", null));
+                .thenReturn(ApiResponse.success("Admin removed", null));
+    }
+
+    // ── DTOs ──────────────────────────────────────────────────────────────────
+    public record LoginRequest(String email, String password) {
+    }
+
+    public record LoginResponse(String token, String id, String email, String name) {
+    }
+
+    public record CreateAdminRequest(String email, String password, String name) {
     }
 }

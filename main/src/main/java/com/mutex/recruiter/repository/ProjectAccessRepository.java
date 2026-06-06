@@ -9,8 +9,12 @@ import reactor.core.publisher.Mono;
 @Repository
 public interface ProjectAccessRepository extends ReactiveMongoRepository<ProjectAccess, String> {
     Flux<ProjectAccess> findByRecruiterProjectId(String recruiterProjectId);
+
     Mono<ProjectAccess> findByRecruiterProjectIdAndUserEmail(String recruiterProjectId, String userEmail);
+
     Flux<ProjectAccess> findByUserEmailAndActiveTrue(String userEmail);
+
     Mono<Boolean> existsByRecruiterProjectIdAndUserEmailAndActiveTrue(String recruiterProjectId, String userEmail);
+
     Mono<Void> deleteByRecruiterProjectId(String recruiterProjectId);
 }

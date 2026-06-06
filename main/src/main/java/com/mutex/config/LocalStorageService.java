@@ -8,7 +8,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -84,6 +85,7 @@ public class LocalStorageService {
         }
         return null;
     }
+
     /**
      * Save a recording chunk (.webm blob) to local storage.
      * Path: storage/recordings/{projectId}/{email}/{chunkId}.webm
@@ -112,7 +114,7 @@ public class LocalStorageService {
 
             try (ZipInputStream zin = new ZipInputStream(new FileInputStream(path.toFile()));
                  java.util.zip.ZipOutputStream zout = new java.util.zip.ZipOutputStream(new FileOutputStream(tempFile))) {
-                
+
                 ZipEntry entry = zin.getNextEntry();
                 while (entry != null) {
                     if (entry.getName().equals(filePath)) {
@@ -152,7 +154,7 @@ public class LocalStorageService {
 
             try (ZipInputStream zin = new ZipInputStream(new FileInputStream(path.toFile()));
                  java.util.zip.ZipOutputStream zout = new java.util.zip.ZipOutputStream(new FileOutputStream(tempFile))) {
-                
+
                 ZipEntry entry = zin.getNextEntry();
                 while (entry != null) {
                     if (!entry.getName().equals(filePath) && !entry.getName().startsWith(filePath + "/")) {

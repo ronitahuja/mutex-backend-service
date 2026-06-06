@@ -1,6 +1,10 @@
 package com.mutex.execution.model;
 
-import lombok.*;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
 import java.util.List;
 
 @Data
@@ -15,8 +19,8 @@ public class ExecutionResult {
     private int passedTests;
     private int failedTests;
     private long executionTimeMs;
-        @Builder.Default
-        private boolean isPublic = true;
+    @Builder.Default
+    private boolean isPublic = true;
 
     @Data
     @Builder

@@ -20,27 +20,28 @@ public class SecurityConfig {
     @Bean
     public SecurityWebFilterChain securityWebFilterChain(ServerHttpSecurity http) {
         return http
-            .csrf(ServerHttpSecurity.CsrfSpec::disable)
-            .cors(cors -> {})                                           // enable CORS handling
-            .httpBasic(ServerHttpSecurity.HttpBasicSpec::disable)
-            .formLogin(ServerHttpSecurity.FormLoginSpec::disable)
-            .authorizeExchange(exchanges -> exchanges
-                // Allow ALL OPTIONS preflight requests (CORS)
-                .pathMatchers(org.springframework.http.HttpMethod.OPTIONS, "/**").permitAll()
-                // Public routes
-                .pathMatchers("/api/auth/**").permitAll()
-                .pathMatchers("/api/public/**").permitAll()
-                .pathMatchers("/api/admin/auth/login").permitAll()
-                .pathMatchers("/ws/**").permitAll()
-                .pathMatchers("/swagger-ui/**", "/v3/api-docs/**", "/webjars/**").permitAll()
-                .pathMatchers("/actuator/health").permitAll()
-                // Admin routes require ADMIN role
-                .pathMatchers("/api/admin/**").hasRole("ADMIN")
-                // Everything else requires authentication
-                .anyExchange().authenticated()
-            )
-            .addFilterAt(jwtAuthFilter, SecurityWebFiltersOrder.AUTHENTICATION)
-            .build();
+                .csrf(ServerHttpSecurity.CsrfSpec::disable)
+                .cors(cors -> {
+                })                                           // enable CORS handling
+                .httpBasic(ServerHttpSecurity.HttpBasicSpec::disable)
+                .formLogin(ServerHttpSecurity.FormLoginSpec::disable)
+                .authorizeExchange(exchanges -> exchanges
+                        // Allow ALL OPTIONS preflight requests (CORS)
+                        .pathMatchers(org.springframework.http.HttpMethod.OPTIONS, "/**").permitAll()
+                        // Public routes
+                        .pathMatchers("/api/auth/**").permitAll()
+                        .pathMatchers("/api/public/**").permitAll()
+                        .pathMatchers("/api/admin/auth/login").permitAll()
+                        .pathMatchers("/ws/**").permitAll()
+                        .pathMatchers("/swagger-ui/**", "/v3/api-docs/**", "/webjars/**").permitAll()
+                        .pathMatchers("/actuator/health").permitAll()
+                        // Admin routes require ADMIN role
+                        .pathMatchers("/api/admin/**").hasRole("ADMIN")
+                        // Everything else requires authentication
+                        .anyExchange().authenticated()
+                )
+                .addFilterAt(jwtAuthFilter, SecurityWebFiltersOrder.AUTHENTICATION)
+                .build();
     }
 
     @Bean

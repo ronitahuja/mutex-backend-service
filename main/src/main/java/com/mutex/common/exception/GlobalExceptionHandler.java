@@ -21,8 +21,8 @@ public class GlobalExceptionHandler {
     public Mono<ResponseEntity<ApiResponse<Object>>> handleApiException(ApiException ex) {
         log.warn("API Exception: {} - {}", ex.getStatus(), ex.getMessage());
         return Mono.just(ResponseEntity
-            .status(ex.getStatus())
-            .body(ApiResponse.error(ex.getMessage())));
+                .status(ex.getStatus())
+                .body(ApiResponse.error(ex.getMessage())));
     }
 
     @ExceptionHandler(WebExchangeBindException.class)
@@ -38,27 +38,27 @@ public class GlobalExceptionHandler {
         });
         log.warn("Validation errors: {}", errors);
         return Mono.just(ResponseEntity
-            .status(HttpStatus.BAD_REQUEST)
-            .body(ApiResponse.<Map<String, String>>builder()
-                .success(false)
-                .message("Validation failed")
-                .data(errors)
-                .build()));
+                .status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.<Map<String, String>>builder()
+                        .success(false)
+                        .message("Validation failed")
+                        .data(errors)
+                        .build()));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
     public Mono<ResponseEntity<ApiResponse<Object>>> handleIllegalArgument(IllegalArgumentException ex) {
         log.warn("Illegal argument: {}", ex.getMessage());
         return Mono.just(ResponseEntity
-            .status(HttpStatus.BAD_REQUEST)
-            .body(ApiResponse.error(ex.getMessage())));
+                .status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.error(ex.getMessage())));
     }
 
     @ExceptionHandler(Exception.class)
     public Mono<ResponseEntity<ApiResponse<Object>>> handleGenericException(Exception ex) {
         log.error("Unhandled exception: {}", ex.getMessage(), ex);
         return Mono.just(ResponseEntity
-            .status(HttpStatus.INTERNAL_SERVER_ERROR)
-            .body(ApiResponse.error("An unexpected error occurred. Please try again later.")));
+                .status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(ApiResponse.error("An unexpected error occurred. Please try again later.")));
     }
 }

@@ -29,68 +29,68 @@ public class TestCaseExecutionService {
 
     public Mono<ExecutionResult> executeTests(String sessionId, String userId) {
         return projectSessionRepository.findById(sessionId)
-            .switchIfEmpty(Mono.error(ApiException.notFound("Project Session not found")))
-            .flatMap(session -> {
-                if (session.getTestCases() == null || session.getTestCases().isEmpty()) {
-                    return Mono.just(ExecutionResult.builder()
-                        .projectId(sessionId)
-                        .userId(userId)
-                        .results(List.of())
-                        .totalTests(0)
-                        .passedTests(0)
-                        .failedTests(0)
-                        .executionTimeMs(0)
-                        .build());
-                }
+                .switchIfEmpty(Mono.error(ApiException.notFound("Project Session not found")))
+                .flatMap(session -> {
+                    if (session.getTestCases() == null || session.getTestCases().isEmpty()) {
+                        return Mono.just(ExecutionResult.builder()
+                                .projectId(sessionId)
+                                .userId(userId)
+                                .results(List.of())
+                                .totalTests(0)
+                                .passedTests(0)
+                                .failedTests(0)
+                                .executionTimeMs(0)
+                                .build());
+                    }
 
-                TestSuite suite = parseTestSuite(session.getTestCases());
-                if (suite == null || suite.getTests() == null || suite.getTests().isEmpty()) {
-                    return Mono.just(ExecutionResult.builder()
-                        .projectId(sessionId)
-                        .userId(userId)
-                        .results(List.of())
-                        .totalTests(0)
-                        .passedTests(0)
-                        .failedTests(0)
-                        .executionTimeMs(0)
-                        .build());
-                }
+                    TestSuite suite = parseTestSuite(session.getTestCases());
+                    if (suite == null || suite.getTests() == null || suite.getTests().isEmpty()) {
+                        return Mono.just(ExecutionResult.builder()
+                                .projectId(sessionId)
+                                .userId(userId)
+                                .results(List.of())
+                                .totalTests(0)
+                                .passedTests(0)
+                                .failedTests(0)
+                                .executionTimeMs(0)
+                                .build());
+                    }
 
-                long startTime = System.currentTimeMillis();
-                return dockerTerminalService.createAndStartContainer(
-                        sessionId + "-test", userId, session.getDockerImage(), session.getS3Key())
-                    .flatMap(containerSession ->
-                        startProjectInContainer(containerSession.getContainerId(), session)
-                            .then(Flux.fromIterable(suite.getTests())
-                                // Execute tests sequentially
-                                .concatMap(tc -> runTestCase(tc, containerSession.getContainerId()))
-                                .collectList()
-                                .flatMap(results -> {
-                                    long elapsed = System.currentTimeMillis() - startTime;
-                                    int passed = (int) results.stream().filter(ExecutionResult.TestCaseResult::isPassed).count();
-                                    ExecutionResult result = ExecutionResult.builder()
-                                        .projectId(sessionId)
-                                        .userId(userId)
-                                        .results(results)
-                                        .totalTests(results.size())
-                                        .passedTests(passed)
-                                        .failedTests(results.size() - passed)
-                                        .executionTimeMs(elapsed)
-                                        .build();
-                                    return dockerTerminalService.stopContainer(containerSession.getContainerId())
-                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
-                                        .thenReturn(result);
-                                })
-                            )
-                            // Make sure container is cleaned up even if error occurs
-                            .onErrorResume(e -> {
-                                log.error("Execution error: ", e);
-                                return dockerTerminalService.stopContainer(containerSession.getContainerId())
-                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
-                                        .then(Mono.error(e));
-                            })
-                    );
-            });
+                    long startTime = System.currentTimeMillis();
+                    return dockerTerminalService.createAndStartContainer(
+                                    sessionId + "-test", userId, session.getDockerImage(), session.getS3Key())
+                            .flatMap(containerSession ->
+                                    startProjectInContainer(containerSession.getContainerId(), session)
+                                            .then(Flux.fromIterable(suite.getTests())
+                                                    // Execute tests sequentially
+                                                    .concatMap(tc -> runTestCase(tc, containerSession.getContainerId()))
+                                                    .collectList()
+                                                    .flatMap(results -> {
+                                                        long elapsed = System.currentTimeMillis() - startTime;
+                                                        int passed = (int) results.stream().filter(ExecutionResult.TestCaseResult::isPassed).count();
+                                                        ExecutionResult result = ExecutionResult.builder()
+                                                                .projectId(sessionId)
+                                                                .userId(userId)
+                                                                .results(results)
+                                                                .totalTests(results.size())
+                                                                .passedTests(passed)
+                                                                .failedTests(results.size() - passed)
+                                                                .executionTimeMs(elapsed)
+                                                                .build();
+                                                        return dockerTerminalService.stopContainer(containerSession.getContainerId())
+                                                                .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
+                                                                .thenReturn(result);
+                                                    })
+                                            )
+                                            // Make sure container is cleaned up even if error occurs
+                                            .onErrorResume(e -> {
+                                                log.error("Execution error: ", e);
+                                                return dockerTerminalService.stopContainer(containerSession.getContainerId())
+                                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
+                                                        .then(Mono.error(e));
+                                            })
+                            );
+                });
     }
 
     private Mono<Void> startProjectInContainer(String containerId, ProjectSession session) {
@@ -99,8 +99,8 @@ public class TestCaseExecutionService {
         }
         // Run command in background and wait a bit for server to spin up
         return dockerTerminalService.execCommand(containerId, session.getStartCommand() + " &")
-            .then(Mono.delay(Duration.ofSeconds(3)))
-            .then();
+                .then(Mono.delay(Duration.ofSeconds(3)))
+                .then();
     }
 
     private Mono<ExecutionResult.TestCaseResult> runTestCase(TestCase testCase, String containerId) {
@@ -111,12 +111,12 @@ public class TestCaseExecutionService {
             case "file_exists", "file exists" -> runFileExistsTest(testCase, containerId);
             case "command" -> runCommandTest(testCase, containerId);
             default -> Mono.just(ExecutionResult.TestCaseResult.builder()
-                .testId(testCase.getId())
-                .testName(testCase.getName())
-                .passed(false)
-                .message("Unknown test type: " + type)
-                .executionTimeMs(System.currentTimeMillis() - start)
-                .build());
+                    .testId(testCase.getId())
+                    .testName(testCase.getName())
+                    .passed(false)
+                    .message("Unknown test type: " + type)
+                    .executionTimeMs(System.currentTimeMillis() - start)
+                    .build());
         };
 
         return resultMono.map(res -> {
@@ -133,11 +133,11 @@ public class TestCaseExecutionService {
         long start = System.currentTimeMillis();
         String method = testCase.getMethod() != null ? testCase.getMethod() : "GET";
         String url = testCase.getEndpoint();
-        
+
         // Build curl command to execute INSIDE the container
         StringBuilder curlCmd = new StringBuilder("curl -s -w \"\\nHTTP_STATUS:%{http_code}\" -X ")
-            .append(method).append(" ");
-            
+                .append(method).append(" ");
+
         Object rawBody = testCase.getBody();
         String bodyStr = rawBody instanceof String ? (String) rawBody : (rawBody != null ? rawBody.toString() : "");
 
@@ -149,64 +149,65 @@ public class TestCaseExecutionService {
         curlCmd.append("'").append(url).append("'");
 
         return dockerTerminalService.execCommand(containerId, curlCmd.toString())
-            .map(output -> {
-                int statusIdx = output.lastIndexOf("HTTP_STATUS:");
-                if (statusIdx == -1) {
+                .map(output -> {
+                    int statusIdx = output.lastIndexOf("HTTP_STATUS:");
+                    if (statusIdx == -1) {
+                        return ExecutionResult.TestCaseResult.builder()
+                                .testId(testCase.getId())
+                                .testName(testCase.getName())
+                                .passed(false)
+                                .message("Failed to execute request or connect to server inside container. (Is the server running?)")
+                                .executionTimeMs(System.currentTimeMillis() - start)
+                                .build();
+                    }
+
+                    String body = output.substring(0, statusIdx);
+                    String statusStr = output.substring(statusIdx + 12).trim();
+                    int statusCode = 0;
+                    try {
+                        statusCode = Integer.parseInt(statusStr);
+                    } catch (Exception ignored) {
+                    }
+
+                    boolean statusOk = testCase.getExpectedStatus() == null || statusCode == testCase.getExpectedStatus();
+                    boolean bodyOk = testCase.getExpectedBodyContains() == null || testCase.getExpectedBodyContains().trim().isEmpty() ||
+                            body.contains(testCase.getExpectedBodyContains());
+
+                    boolean passed = statusOk && bodyOk;
+                    String msg = passed ? "Test passed" :
+                            (!statusOk ? "Expected status " + testCase.getExpectedStatus() + " got " + statusCode : "Body mismatch. Got: " + body);
+
                     return ExecutionResult.TestCaseResult.builder()
+                            .testId(testCase.getId())
+                            .testName(testCase.getName())
+                            .passed(passed)
+                            .message(msg)
+                            .executionTimeMs(System.currentTimeMillis() - start)
+                            .build();
+                })
+                .onErrorReturn(ExecutionResult.TestCaseResult.builder()
                         .testId(testCase.getId())
                         .testName(testCase.getName())
                         .passed(false)
-                        .message("Failed to execute request or connect to server inside container. (Is the server running?)")
+                        .message("HTTP request execution failed entirely.")
                         .executionTimeMs(System.currentTimeMillis() - start)
-                        .build();
-                }
-                
-                String body = output.substring(0, statusIdx);
-                String statusStr = output.substring(statusIdx + 12).trim();
-                int statusCode = 0;
-                try {
-                    statusCode = Integer.parseInt(statusStr);
-                } catch(Exception ignored) {}
-
-                boolean statusOk = testCase.getExpectedStatus() == null || statusCode == testCase.getExpectedStatus();
-                boolean bodyOk = testCase.getExpectedBodyContains() == null || testCase.getExpectedBodyContains().trim().isEmpty() || 
-                                 body.contains(testCase.getExpectedBodyContains());
-                                 
-                boolean passed = statusOk && bodyOk;
-                String msg = passed ? "Test passed" :
-                    (!statusOk ? "Expected status " + testCase.getExpectedStatus() + " got " + statusCode : "Body mismatch. Got: " + body);
-                    
-                return ExecutionResult.TestCaseResult.builder()
-                    .testId(testCase.getId())
-                    .testName(testCase.getName())
-                    .passed(passed)
-                    .message(msg)
-                    .executionTimeMs(System.currentTimeMillis() - start)
-                    .build();
-            })
-            .onErrorReturn(ExecutionResult.TestCaseResult.builder()
-                .testId(testCase.getId())
-                .testName(testCase.getName())
-                .passed(false)
-                .message("HTTP request execution failed entirely.")
-                .executionTimeMs(System.currentTimeMillis() - start)
-                .build());
+                        .build());
     }
 
     private Mono<ExecutionResult.TestCaseResult> runFileExistsTest(TestCase testCase, String containerId) {
         long start = System.currentTimeMillis();
         String command = "test -f /workspace/" + testCase.getPath() + " && echo EXISTS || echo MISSING";
         return dockerTerminalService.execCommand(containerId, command)
-            .map(output -> {
-                boolean passed = output.trim().contains("EXISTS");
-                return ExecutionResult.TestCaseResult.builder()
-                    .testId(testCase.getId())
-                    .testName(testCase.getName())
-                    .passed(passed)
-                    .message(passed ? "File exists" : "File not found: " + testCase.getPath())
-                    .executionTimeMs(System.currentTimeMillis() - start)
-                    .build();
-            });
+                .map(output -> {
+                    boolean passed = output.trim().contains("EXISTS");
+                    return ExecutionResult.TestCaseResult.builder()
+                            .testId(testCase.getId())
+                            .testName(testCase.getName())
+                            .passed(passed)
+                            .message(passed ? "File exists" : "File not found: " + testCase.getPath())
+                            .executionTimeMs(System.currentTimeMillis() - start)
+                            .build();
+                });
     }
 
     private Mono<ExecutionResult.TestCaseResult> runCommandTest(TestCase testCase, String containerId) {
@@ -214,26 +215,26 @@ public class TestCaseExecutionService {
         String command = testCase.getCommand();
         if (command == null || command.isEmpty()) {
             return Mono.just(ExecutionResult.TestCaseResult.builder()
-                .testId(testCase.getId())
-                .testName(testCase.getName())
-                .passed(false)
-                .message("No command specified")
-                .executionTimeMs(0L)
-                .build());
-        }
-        return dockerTerminalService.execCommand(containerId, command)
-            .map(output -> {
-                boolean passed = testCase.getExpectedBodyContains() == null || 
-                                 testCase.getExpectedBodyContains().trim().isEmpty() ||
-                                 output.contains(testCase.getExpectedBodyContains());
-                return ExecutionResult.TestCaseResult.builder()
                     .testId(testCase.getId())
                     .testName(testCase.getName())
-                    .passed(passed)
-                    .message(passed ? "Command output matched" : "Output did not match expected: " + testCase.getExpectedBodyContains() + "\nOutput:\n" + output)
-                    .executionTimeMs(System.currentTimeMillis() - start)
-                    .build();
-            });
+                    .passed(false)
+                    .message("No command specified")
+                    .executionTimeMs(0L)
+                    .build());
+        }
+        return dockerTerminalService.execCommand(containerId, command)
+                .map(output -> {
+                    boolean passed = testCase.getExpectedBodyContains() == null ||
+                            testCase.getExpectedBodyContains().trim().isEmpty() ||
+                            output.contains(testCase.getExpectedBodyContains());
+                    return ExecutionResult.TestCaseResult.builder()
+                            .testId(testCase.getId())
+                            .testName(testCase.getName())
+                            .passed(passed)
+                            .message(passed ? "Command output matched" : "Output did not match expected: " + testCase.getExpectedBodyContains() + "\nOutput:\n" + output)
+                            .executionTimeMs(System.currentTimeMillis() - start)
+                            .build();
+                });
     }
 
     private TestSuite parseTestSuite(Map<String, Object> testCasesMap) {

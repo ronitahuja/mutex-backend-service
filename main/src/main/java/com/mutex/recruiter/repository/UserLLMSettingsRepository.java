@@ -8,5 +8,6 @@ import reactor.core.publisher.Mono;
 @Repository
 public interface UserLLMSettingsRepository extends ReactiveMongoRepository<UserLLMSettings, String> {
     Mono<UserLLMSettings> findByRecruiterProjectIdAndUserEmail(String recruiterProjectId, String userEmail);
+
     Mono<Void> deleteByRecruiterProjectId(String recruiterProjectId);
 }

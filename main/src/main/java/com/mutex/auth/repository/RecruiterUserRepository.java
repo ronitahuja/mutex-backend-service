@@ -8,5 +8,6 @@ import reactor.core.publisher.Mono;
 @Repository
 public interface RecruiterUserRepository extends ReactiveMongoRepository<RecruiterUser, String> {
     Mono<RecruiterUser> findByCompanyEmail(String companyEmail);
+
     Mono<Boolean> existsByCompanyEmail(String companyEmail);
 }

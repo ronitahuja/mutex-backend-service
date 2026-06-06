@@ -9,8 +9,11 @@ import reactor.core.publisher.Mono;
 @Repository
 public interface ScreenRecordingRepository extends ReactiveMongoRepository<ScreenRecording, String> {
     Mono<ScreenRecording> findByRecruiterProjectIdAndUserEmailAndStatus(
-        String recruiterProjectId, String userEmail, String status);
+            String recruiterProjectId, String userEmail, String status);
+
     Flux<ScreenRecording> findByRecruiterProjectId(String recruiterProjectId);
+
     Flux<ScreenRecording> findByRecruiterProjectIdAndUserEmail(String recruiterProjectId, String userEmail);
+
     Mono<Void> deleteByRecruiterProjectId(String recruiterProjectId);
 }

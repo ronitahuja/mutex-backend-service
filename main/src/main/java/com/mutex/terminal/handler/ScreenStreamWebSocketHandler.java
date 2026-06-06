@@ -13,9 +13,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * WebRTC Signaling relay for screen streaming.
- *
+ * <p>
  * URL: /ws/screen/{projectId}/{email}?role=sender|receiver
- *
+ * <p>
  * The candidate browser connects as role=sender.
  * The recruiter browser connects as role=receiver.
  * This handler relays JSON signaling messages (SDP offer/answer, ICE candidates)
@@ -68,27 +68,27 @@ public class ScreenStreamWebSocketHandler implements WebSocketHandler {
 
         // Forward incoming messages from sender to receiver
         Mono<Void> inbound = session.receive()
-            .map(WebSocketMessage::getPayloadAsText)
-            .doOnNext(msg -> {
-                log.debug("Sender -> Receiver [{}]: {}", channelKey, msg.length() > 100 ? msg.substring(0, 100) + "..." : msg);
-                Sinks.Many<String> recvSink = receiverSinks.get(channelKey);
-                if (recvSink != null) {
-                    recvSink.tryEmitNext(msg);
-                }
-            })
-            .then();
+                .map(WebSocketMessage::getPayloadAsText)
+                .doOnNext(msg -> {
+                    log.debug("Sender -> Receiver [{}]: {}", channelKey, msg.length() > 100 ? msg.substring(0, 100) + "..." : msg);
+                    Sinks.Many<String> recvSink = receiverSinks.get(channelKey);
+                    if (recvSink != null) {
+                        recvSink.tryEmitNext(msg);
+                    }
+                })
+                .then();
 
         // Forward messages from receiver (answer/ICE) back to sender
         Mono<Void> outbound = session.send(
-            senderSink.asFlux().map(session::textMessage)
+                senderSink.asFlux().map(session::textMessage)
         );
 
         return Mono.zip(inbound, outbound)
-            .doFinally(signal -> {
-                log.info("Sender disconnected: {}", channelKey);
-                senderSinks.remove(channelKey);
-            })
-            .then();
+                .doFinally(signal -> {
+                    log.info("Sender disconnected: {}", channelKey);
+                    senderSinks.remove(channelKey);
+                })
+                .then();
     }
 
     private Mono<Void> handleReceiver(WebSocketSession session, String channelKey) {
@@ -98,26 +98,26 @@ public class ScreenStreamWebSocketHandler implements WebSocketHandler {
 
         // Forward incoming messages from receiver to sender (answer + ICE candidates)
         Mono<Void> inbound = session.receive()
-            .map(WebSocketMessage::getPayloadAsText)
-            .doOnNext(msg -> {
-                log.debug("Receiver -> Sender [{}]: {}", channelKey, msg.length() > 100 ? msg.substring(0, 100) + "..." : msg);
-                Sinks.Many<String> sendSink = senderSinks.get(channelKey);
-                if (sendSink != null) {
-                    sendSink.tryEmitNext(msg);
-                }
-            })
-            .then();
+                .map(WebSocketMessage::getPayloadAsText)
+                .doOnNext(msg -> {
+                    log.debug("Receiver -> Sender [{}]: {}", channelKey, msg.length() > 100 ? msg.substring(0, 100) + "..." : msg);
+                    Sinks.Many<String> sendSink = senderSinks.get(channelKey);
+                    if (sendSink != null) {
+                        sendSink.tryEmitNext(msg);
+                    }
+                })
+                .then();
 
         // Forward messages from sender (offer/ICE) to receiver
         Mono<Void> outbound = session.send(
-            receiverSink.asFlux().map(session::textMessage)
+                receiverSink.asFlux().map(session::textMessage)
         );
 
         return Mono.zip(inbound, outbound)
-            .doFinally(signal -> {
-                log.info("Receiver disconnected: {}", channelKey);
-                receiverSinks.remove(channelKey);
-            })
-            .then();
+                .doFinally(signal -> {
+                    log.info("Receiver disconnected: {}", channelKey);
+                    receiverSinks.remove(channelKey);
+                })
+                .then();
     }
 }

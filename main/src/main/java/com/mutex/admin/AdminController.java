@@ -5,10 +5,10 @@ import com.mutex.auth.model.UserRole;
 import com.mutex.auth.repository.RecruiterUserRepository;
 import com.mutex.common.dto.ApiResponse;
 import com.mutex.common.exception.ApiException;
-import com.mutex.project.model.Project;
-import com.mutex.project.service.ProjectService;
-import com.mutex.project.service.ProjectGeneratorService;
 import com.mutex.config.LocalStorageService;
+import com.mutex.project.model.Project;
+import com.mutex.project.service.ProjectGeneratorService;
+import com.mutex.project.service.ProjectService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -40,12 +40,12 @@ public class AdminController {
             @RequestPart("file") org.springframework.http.codec.multipart.FilePart file) {
         return localStorageService.saveProjectZip(id, file)
                 .flatMap(key ->
-                    projectService.getProjectById(id, true, null)
-                        .flatMap(existing -> {
-                            existing.setS3Key(key);
-                            return projectService.saveProject(existing);
-                        })
-                        .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
+                        projectService.getProjectById(id, true, null)
+                                .flatMap(existing -> {
+                                    existing.setS3Key(key);
+                                    return projectService.saveProject(existing);
+                                })
+                                .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
                 );
     }
 
@@ -97,11 +97,11 @@ public class AdminController {
             project.setId(UUID.randomUUID().toString());
         }
         if (project.getTestCases() == null) project.setTestCases(new HashMap<>());
-        if (project.getTags()      == null) project.setTags(new ArrayList<>());
-        
+        if (project.getTags() == null) project.setTags(new ArrayList<>());
+
         project.setPublic(true);
         project.setOwnerId(null);
-        
+
         log.info("Admin creating public project: {}", project.getName());
         return projectService.saveProject(project)
                 .map(saved -> ApiResponse.success("Project created", saved));
@@ -113,20 +113,20 @@ public class AdminController {
             @RequestBody Project project) {
         return projectService.getProjectById(id, true, null)
                 .flatMap(existing -> {
-                    if (project.getName()            != null) existing.setName(project.getName());
-                    if (project.getDescription()     != null) existing.setDescription(project.getDescription());
-                    if (project.getReadme()          != null) existing.setReadme(project.getReadme());
-                    if (project.getDifficulty()      != null) existing.setDifficulty(project.getDifficulty());
-                    if (project.getTags()            != null) existing.setTags(project.getTags());
-                    if (project.getLanguage()        != null) existing.setLanguage(project.getLanguage());
-                    if (project.getCategory()        != null) existing.setCategory(project.getCategory());
-                    if (project.getS3Key()           != null) existing.setS3Key(project.getS3Key());
-                    if (project.getTestCases()       != null) existing.setTestCases(project.getTestCases());
-                    if (project.getDockerImage()     != null) existing.setDockerImage(project.getDockerImage());
-                    if (project.getStartCommand()    != null) existing.setStartCommand(project.getStartCommand());
-                    if (project.getEstimatedMinutes() > 0)    existing.setEstimatedMinutes(project.getEstimatedMinutes());
-                    if (project.getOrder()           >= 0)    existing.setOrder(project.getOrder());
-                    if (project.getStatus()          != null) existing.setStatus(project.getStatus());
+                    if (project.getName() != null) existing.setName(project.getName());
+                    if (project.getDescription() != null) existing.setDescription(project.getDescription());
+                    if (project.getReadme() != null) existing.setReadme(project.getReadme());
+                    if (project.getDifficulty() != null) existing.setDifficulty(project.getDifficulty());
+                    if (project.getTags() != null) existing.setTags(project.getTags());
+                    if (project.getLanguage() != null) existing.setLanguage(project.getLanguage());
+                    if (project.getCategory() != null) existing.setCategory(project.getCategory());
+                    if (project.getS3Key() != null) existing.setS3Key(project.getS3Key());
+                    if (project.getTestCases() != null) existing.setTestCases(project.getTestCases());
+                    if (project.getDockerImage() != null) existing.setDockerImage(project.getDockerImage());
+                    if (project.getStartCommand() != null) existing.setStartCommand(project.getStartCommand());
+                    if (project.getEstimatedMinutes() > 0) existing.setEstimatedMinutes(project.getEstimatedMinutes());
+                    if (project.getOrder() >= 0) existing.setOrder(project.getOrder());
+                    if (project.getStatus() != null) existing.setStatus(project.getStatus());
                     return projectService.saveProject(existing);
                 })
                 .map(saved -> ApiResponse.success("Project updated", saved));
@@ -135,9 +135,9 @@ public class AdminController {
     @PatchMapping("/projects/{id}/toggle")
     public Mono<ApiResponse<Project>> toggleActive(@PathVariable String id) {
         return projectService.getProjectById(id, true, null)
-                .flatMap(p -> { 
-                    p.setStatus(p.getStatus().equals("ACTIVE") ? "ARCHIVED" : "ACTIVE"); 
-                    return projectService.saveProject(p); 
+                .flatMap(p -> {
+                    p.setStatus(p.getStatus().equals("ACTIVE") ? "ARCHIVED" : "ACTIVE");
+                    return projectService.saveProject(p);
                 })
                 .map(p -> ApiResponse.success("Project status toggled", p));
     }
@@ -145,7 +145,7 @@ public class AdminController {
     @DeleteMapping("/projects/{id}")
     public Mono<ApiResponse<Void>> deleteProject(@PathVariable String id) {
         return projectService.deleteProject(id, true, null)
-                .thenReturn(ApiResponse.<Void>success("Project deleted", null));
+                .thenReturn(ApiResponse.success("Project deleted", null));
     }
 
     @PutMapping("/projects/{id}/testcases/{tcId}")
@@ -177,14 +177,13 @@ public class AdminController {
 
     // ─── RECRUITER ENDPOINTS ────────────────────────────────────────────────────────
 
-    public record CreateRecruiterRequest(
-            String name, String companyEmail, String password,
-            String companyName, String companyWebsite) {}
-
     @GetMapping("/recruiters")
     public Flux<RecruiterUser> listRecruiters() {
         return recruiterUserRepository.findAll()
-                .map(r -> { r.setPasswordHash(null); return r; });
+                .map(r -> {
+                    r.setPasswordHash(null);
+                    return r;
+                });
     }
 
     @PostMapping("/recruiters")
@@ -193,7 +192,7 @@ public class AdminController {
             @RequestBody CreateRecruiterRequest req) {
         return recruiterUserRepository.existsByCompanyEmail(req.companyEmail())
                 .flatMap(exists -> {
-                    if (exists) return Mono.<RecruiterUser>error(
+                    if (exists) return Mono.error(
                             ApiException.conflict("Email already registered"));
                     RecruiterUser r = RecruiterUser.builder()
                             .id(UUID.randomUUID().toString())
@@ -209,12 +208,20 @@ public class AdminController {
                             .build();
                     return recruiterUserRepository.save(r);
                 })
-                .map(saved -> { saved.setPasswordHash(null); return ApiResponse.success("Recruiter created", saved); });
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Recruiter created", saved);
+                });
     }
 
     @DeleteMapping("/recruiters/{id}")
     public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id) {
         return recruiterUserRepository.deleteById(id)
-                .thenReturn(ApiResponse.<Void>success("Recruiter removed", null));
+                .thenReturn(ApiResponse.success("Recruiter removed", null));
+    }
+
+    public record CreateRecruiterRequest(
+            String name, String companyEmail, String password,
+            String companyName, String companyWebsite) {
     }
 }

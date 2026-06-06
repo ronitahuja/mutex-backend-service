@@ -1,16 +1,16 @@
 package com.mutex.recruiter.controller;
 
 import com.mutex.common.dto.ApiResponse;
+import com.mutex.project.model.Project;
+import com.mutex.project.service.ProjectGeneratorService;
+import com.mutex.project.service.ProjectService;
 import com.mutex.recruiter.dto.CreateRecruiterProjectRequest;
 import com.mutex.recruiter.dto.LLMSettingsRequest;
 import com.mutex.recruiter.dto.RecordingChunkRequest;
 import com.mutex.recruiter.dto.ShareProjectRequest;
 import com.mutex.recruiter.model.ProjectAccess;
-import com.mutex.project.model.Project;
 import com.mutex.recruiter.model.ScreenRecording;
 import com.mutex.recruiter.model.UserLLMSettings;
-import com.mutex.project.service.ProjectGeneratorService;
-import com.mutex.project.service.ProjectService;
 import com.mutex.recruiter.service.ScreenRecordingService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -20,7 +20,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
@@ -72,8 +71,8 @@ public class RecruiterController {
     public Mono<ApiResponse<List<Project>>> getProjects(Authentication authentication) {
         log.info("Fetching recruiter projects for user: {}", authentication.getName());
         return projectService.getProjects(false, authentication.getName())
-            .collectList()
-            .map(ApiResponse::success);
+                .collectList()
+                .map(ApiResponse::success);
     }
 
     @GetMapping("/projects/{projectId}")
@@ -103,26 +102,26 @@ public class RecruiterController {
             Authentication authentication) {
         return localStorageService.saveProjectZip(projectId, file)
                 .flatMap(key ->
-                    projectService.getProjectById(projectId, false, authentication.getName())
-                        .flatMap(existing -> {
-                            existing.setS3Key(key);
-                            return projectService.saveProject(existing);
-                        })
-                        .flatMap(savedProject -> 
-                            projectSessionRepository.findByTemplateIdAndStatus(projectId, "ACTIVE")
-                                .flatMap(session -> {
-                                    session.setS3Key(key);
-                                    return projectSessionRepository.save(session)
-                                        .then(terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
-                                        .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key))
-                                        .onErrorResume(e -> {
-                                            log.warn("Failed to sync new zip to session {}: {}", session.getId(), e.getMessage());
-                                            return Mono.empty();
-                                        });
+                        projectService.getProjectById(projectId, false, authentication.getName())
+                                .flatMap(existing -> {
+                                    existing.setS3Key(key);
+                                    return projectService.saveProject(existing);
                                 })
-                                .collectList()
-                        )
-                        .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
+                                .flatMap(savedProject ->
+                                        projectSessionRepository.findByTemplateIdAndStatus(projectId, "ACTIVE")
+                                                .flatMap(session -> {
+                                                    session.setS3Key(key);
+                                                    return projectSessionRepository.save(session)
+                                                            .then(terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+                                                            .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key))
+                                                            .onErrorResume(e -> {
+                                                                log.warn("Failed to sync new zip to session {}: {}", session.getId(), e.getMessage());
+                                                                return Mono.empty();
+                                                            });
+                                                })
+                                                .collectList()
+                                )
+                                .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
                 );
     }
 
@@ -135,12 +134,12 @@ public class RecruiterController {
             Authentication authentication) {
         String key = "projects/" + projectId + ".zip";
         return localStorageService.updateFileInZip(key, path, request.content())
-            .then(dockerTerminalService.syncFileUpdate(projectId, path, request.content()))
-            .then(Mono.fromRunnable(() -> {
-                // Notify candidates to refresh their file tree
-                terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
-            }))
-            .thenReturn(ApiResponse.success("File updated and synced", null));
+                .then(dockerTerminalService.syncFileUpdate(projectId, path, request.content()))
+                .then(Mono.fromRunnable(() -> {
+                    // Notify candidates to refresh their file tree
+                    terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
+                }))
+                .thenReturn(ApiResponse.success("File updated and synced", null));
     }
 
     @DeleteMapping("/projects/{projectId}/files")
@@ -151,11 +150,11 @@ public class RecruiterController {
             Authentication authentication) {
         String key = "projects/" + projectId + ".zip";
         return localStorageService.deleteFileFromZip(key, path)
-            .then(dockerTerminalService.syncFileDelete(projectId, path))
-            .then(Mono.fromRunnable(() -> {
-                terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
-            }))
-            .thenReturn(ApiResponse.success("File deleted and synced", null));
+                .then(dockerTerminalService.syncFileDelete(projectId, path))
+                .then(Mono.fromRunnable(() -> {
+                    terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
+                }))
+                .thenReturn(ApiResponse.success("File deleted and synced", null));
     }
 
     @GetMapping("/projects/{projectId}/files-tree")
@@ -217,7 +216,7 @@ public class RecruiterController {
             @Valid @RequestBody ShareProjectRequest request,
             Authentication authentication) {
         return projectService.shareProject(projectId, request, authentication.getName())
-                .thenReturn(ApiResponse.<Void>successMessage("Project shared successfully"));
+                .thenReturn(ApiResponse.successMessage("Project shared successfully"));
     }
 
     @GetMapping("/projects/{projectId}/access")
@@ -226,8 +225,8 @@ public class RecruiterController {
             @PathVariable String projectId,
             Authentication authentication) {
         return projectService.getProjectUsers(projectId, authentication.getName())
-            .collectList()
-            .map(ApiResponse::success);
+                .collectList()
+                .map(ApiResponse::success);
     }
 
     @PutMapping("/projects/{projectId}/access/{email}/revoke")
@@ -237,7 +236,7 @@ public class RecruiterController {
             @PathVariable String email,
             Authentication authentication) {
         return projectService.revokeAccess(projectId, email, authentication.getName())
-                .thenReturn(ApiResponse.<Void>successMessage("Access revoked successfully"));
+                .thenReturn(ApiResponse.successMessage("Access revoked successfully"));
     }
 
     @GetMapping("/projects/{projectId}/settings/llm/{email}")
@@ -280,7 +279,7 @@ public class RecruiterController {
         return projectService.saveRecordingChunk(projectId, request, authentication.getName())
                 .map(ApiResponse::success);
     }
-    
+
     @GetMapping("/recordings/upload-url")
     @Operation(summary = "Generate upload URL for recording chunk")
     public Mono<ApiResponse<Map<String, String>>> generateUploadUrl(
@@ -333,10 +332,10 @@ public class RecruiterController {
         }
         org.springframework.core.io.Resource resource = new org.springframework.core.io.FileSystemResource(file);
         return Mono.just(
-            org.springframework.http.ResponseEntity.ok()
-                .contentType(org.springframework.http.MediaType.parseMediaType("video/webm"))
-                .header("Accept-Ranges", "bytes")
-                .body(resource)
+                org.springframework.http.ResponseEntity.ok()
+                        .contentType(org.springframework.http.MediaType.parseMediaType("video/webm"))
+                        .header("Accept-Ranges", "bytes")
+                        .body(resource)
         );
     }
 
@@ -346,6 +345,6 @@ public class RecruiterController {
             @PathVariable String projectId,
             Authentication authentication) {
         return projectService.deleteProject(projectId, false, authentication.getName())
-                .thenReturn(ApiResponse.<Void>successMessage("Project and all associated data deleted"));
+                .thenReturn(ApiResponse.successMessage("Project and all associated data deleted"));
     }
 }

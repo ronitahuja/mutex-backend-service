@@ -15,20 +15,20 @@ public class OpenApiConfig {
     @Bean
     public OpenAPI mutexOpenAPI() {
         return new OpenAPI()
-            .info(new Info()
-                .title("Mutex API")
-                .description("Mutex Vibe Code Practice Platform REST API")
-                .version("1.0.0")
-                .contact(new Contact()
-                    .name("Mutex Team")
-                    .email("dev@mutex.dev")))
-            .addSecurityItem(new SecurityRequirement().addList("Bearer Authentication"))
-            .components(new Components()
-                .addSecuritySchemes("Bearer Authentication",
-                    new SecurityScheme()
-                        .type(SecurityScheme.Type.HTTP)
-                        .scheme("bearer")
-                        .bearerFormat("JWT")
-                        .description("Enter JWT token")));
+                .info(new Info()
+                        .title("Mutex API")
+                        .description("Mutex Vibe Code Practice Platform REST API")
+                        .version("1.0.0")
+                        .contact(new Contact()
+                                .name("Mutex Team")
+                                .email("dev@mutex.dev")))
+                .addSecurityItem(new SecurityRequirement().addList("Bearer Authentication"))
+                .components(new Components()
+                        .addSecuritySchemes("Bearer Authentication",
+                                new SecurityScheme()
+                                        .type(SecurityScheme.Type.HTTP)
+                                        .scheme("bearer")
+                                        .bearerFormat("JWT")
+                                        .description("Enter JWT token")));
     }
 }
