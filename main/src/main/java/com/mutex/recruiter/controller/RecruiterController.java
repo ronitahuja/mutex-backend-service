@@ -38,6 +38,10 @@ public class RecruiterController {
     private final ProjectGeneratorService projectGeneratorService;
     private final ScreenRecordingService screenRecordingService;
     private final com.mutex.config.LocalStorageService localStorageService;
+    private final com.mutex.terminal.service.DockerTerminalService dockerTerminalService;
+    private final com.mutex.terminal.handler.TerminalWebSocketHandler terminalWebSocketHandler;
+    private final com.mutex.project.repository.ProjectSessionRepository projectSessionRepository;
+    private final com.mutex.terminal.repository.TerminalSessionRepository terminalSessionRepository;
 
     @PostMapping("/projects/generate")
     @Operation(summary = "Generate a project using AI based on description")
@@ -66,6 +70,7 @@ public class RecruiterController {
     @GetMapping("/projects")
     @Operation(summary = "Get all projects for the logged-in recruiter")
     public Mono<ApiResponse<List<Project>>> getProjects(Authentication authentication) {
+        log.info("Fetching recruiter projects for user: {}", authentication.getName());
         return projectService.getProjects(false, authentication.getName())
             .collectList()
             .map(ApiResponse::success);
@@ -103,8 +108,54 @@ public class RecruiterController {
                             existing.setS3Key(key);
                             return projectService.saveProject(existing);
                         })
+                        .flatMap(savedProject -> 
+                            projectSessionRepository.findByTemplateIdAndStatus(projectId, "ACTIVE")
+                                .flatMap(session -> {
+                                    session.setS3Key(key);
+                                    return projectSessionRepository.save(session)
+                                        .then(terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+                                        .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key))
+                                        .onErrorResume(e -> {
+                                            log.warn("Failed to sync new zip to session {}: {}", session.getId(), e.getMessage());
+                                            return Mono.empty();
+                                        });
+                                })
+                                .collectList()
+                        )
                         .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
                 );
+    }
+
+    @PutMapping("/projects/{projectId}/files")
+    @Operation(summary = "Update a file in the project template and sync to candidates")
+    public Mono<ApiResponse<Void>> updateProjectFile(
+            @PathVariable String projectId,
+            @RequestParam String path,
+            @Valid @RequestBody com.mutex.project.dto.FileContentRequest request,
+            Authentication authentication) {
+        String key = "projects/" + projectId + ".zip";
+        return localStorageService.updateFileInZip(key, path, request.content())
+            .then(dockerTerminalService.syncFileUpdate(projectId, path, request.content()))
+            .then(Mono.fromRunnable(() -> {
+                // Notify candidates to refresh their file tree
+                terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
+            }))
+            .thenReturn(ApiResponse.success("File updated and synced", null));
+    }
+
+    @DeleteMapping("/projects/{projectId}/files")
+    @Operation(summary = "Delete a file from the project template and sync to candidates")
+    public Mono<ApiResponse<Void>> deleteProjectFile(
+            @PathVariable String projectId,
+            @RequestParam String path,
+            Authentication authentication) {
+        String key = "projects/" + projectId + ".zip";
+        return localStorageService.deleteFileFromZip(key, path)
+            .then(dockerTerminalService.syncFileDelete(projectId, path))
+            .then(Mono.fromRunnable(() -> {
+                terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
+            }))
+            .thenReturn(ApiResponse.success("File deleted and synced", null));
     }
 
     @GetMapping("/projects/{projectId}/files-tree")
@@ -258,6 +309,35 @@ public class RecruiterController {
             Authentication authentication) {
         return screenRecordingService.completeRecording(projectId, userEmail)
                 .map(ApiResponse::success);
+    }
+
+    @PostMapping(value = "/recordings/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
+    @Operation(summary = "Upload a recording chunk as multipart/form-data")
+    public Mono<ApiResponse<Map<String, String>>> uploadRecordingChunk(
+            @RequestParam String projectId,
+            @RequestParam String userEmail,
+            @RequestParam String chunkId,
+            @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
+            Authentication authentication) {
+        return localStorageService.saveRecordingChunk(projectId, userEmail, chunkId, file)
+                .map(s3Key -> ApiResponse.success("Chunk uploaded", Map.of("s3Key", s3Key)));
+    }
+
+    @GetMapping("/recordings/view")
+    @Operation(summary = "Stream a recording chunk by s3Key")
+    public Mono<org.springframework.http.ResponseEntity<org.springframework.core.io.Resource>> viewRecording(
+            @RequestParam String key) {
+        java.io.File file = localStorageService.getRecordingFile(key);
+        if (!file.exists()) {
+            return Mono.just(org.springframework.http.ResponseEntity.notFound().build());
+        }
+        org.springframework.core.io.Resource resource = new org.springframework.core.io.FileSystemResource(file);
+        return Mono.just(
+            org.springframework.http.ResponseEntity.ok()
+                .contentType(org.springframework.http.MediaType.parseMediaType("video/webm"))
+                .header("Accept-Ranges", "bytes")
+                .body(resource)
+        );
     }
 
     @DeleteMapping("/projects/{projectId}")

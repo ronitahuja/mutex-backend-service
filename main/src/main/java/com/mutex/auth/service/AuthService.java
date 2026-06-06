@@ -165,6 +165,12 @@ public class AuthService {
             .thenReturn(new AuthResponse("OTP resent successfully.", true));
     }
 
+    public Mono<AuthResponse> sendCandidateOtp(String email, String recruiterProjectId) {
+        String purpose = "project-access:" + recruiterProjectId;
+        return otpService.sendOtp(email, purpose)
+            .thenReturn(new AuthResponse("OTP sent successfully.", true));
+    }
+
     public Mono<LoginResponse> loginCandidate(String email, String otp, String recruiterProjectId) {
         String purpose = "project-access:" + recruiterProjectId;
         return otpService.verifyOtp(email, otp, purpose)

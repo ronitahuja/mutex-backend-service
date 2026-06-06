@@ -3,7 +3,9 @@ package com.mutex.terminal.handler;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.model.Frame;
+import com.mutex.project.repository.ProjectRepository;
 import com.mutex.project.repository.ProjectSessionRepository;
+import com.mutex.project.model.ProjectSession;
 import com.mutex.terminal.model.TerminalSession;
 import com.mutex.terminal.repository.TerminalSessionRepository;
 import com.mutex.terminal.service.DockerTerminalService;
@@ -22,6 +24,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
@@ -31,9 +34,21 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
     private final DockerTerminalService dockerTerminalService;
     private final ProjectSessionRepository projectSessionRepository;
     private final TerminalSessionRepository terminalSessionRepository;
+    private final ProjectRepository projectRepository;
 
     private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
     private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
+
+    public void broadcastToProject(String projectId, String message) {
+        List<String> sessions = projectSessions.getOrDefault(projectId, List.of());
+        for (String sessionId : sessions) {
+            Sinks.Many<String> sink = outputSinks.get(sessionId);
+            if (sink != null) {
+                sink.tryEmitNext(message);
+            }
+        }
+    }
 
     @Override
     public Mono<Void> handle(WebSocketSession session) {
@@ -41,6 +56,8 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         String projectId = extractProjectId(session.getHandshakeInfo().getUri());
 
         log.info("WebSocket connection: session={} projectId={}", wsSessionId, projectId);
+
+        projectSessions.computeIfAbsent(projectId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(wsSessionId);
 
         Sinks.Many<String> outputSink = Sinks.many().multicast().onBackpressureBuffer();
         outputSinks.put(wsSessionId, outputSink);
@@ -56,14 +73,26 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         inputStreams.put(wsSessionId, pout);
 
         Mono<Void> setupMono = projectSessionRepository.findById(projectId)
-            .flatMap(project ->
-                terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
-                    .switchIfEmpty(
-                        dockerTerminalService.createAndStartContainer(
-                            projectId, "system", project.getDockerImage(), project.getS3Key()
-                        )
-                    )
-            )
+            .flatMap(projectSession -> {
+                // Always fetch the s3Key from the template to get the latest upload
+                String templateId = projectSession.getTemplateId();
+                Mono<String> s3KeyMono = (templateId != null && !templateId.isEmpty())
+                    ? projectRepository.findById(templateId)
+                        .map(t -> t.getS3Key() != null ? t.getS3Key() : projectSession.getS3Key())
+                        .defaultIfEmpty(projectSession.getS3Key() != null ? projectSession.getS3Key() : "")
+                    : Mono.just(projectSession.getS3Key() != null ? projectSession.getS3Key() : "");
+
+                return s3KeyMono.flatMap(resolvedS3Key -> {
+                    String dockerImage = projectSession.getDockerImage() != null ? projectSession.getDockerImage() : "node:20-alpine";
+                    log.info("Container setup: projectId={}, s3Key={}, image={}", projectId, resolvedS3Key, dockerImage);
+                    return terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
+                        .switchIfEmpty(
+                            dockerTerminalService.createAndStartContainer(
+                                projectId, "system", dockerImage, resolvedS3Key
+                            )
+                        );
+                });
+            })
             .doOnNext(ts -> {
                 TerminalSession terminalSession = (TerminalSession) ts;
                 try {
@@ -75,9 +104,32 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                         .withCmd("sh")
                         .exec();
 
+                    // Wrap pin to suppress "Pipe closed" log spam on disconnect
+                    java.io.InputStream safePin = new java.io.InputStream() {
+                        @Override
+                        public int read() throws IOException {
+                            try { return pin.read(); }
+                            catch (IOException e) { if ("Pipe closed".equals(e.getMessage())) return -1; throw e; }
+                        }
+                        @Override
+                        public int read(byte[] b, int off, int len) throws IOException {
+                            try { return pin.read(b, off, len); }
+                            catch (IOException e) { if ("Pipe closed".equals(e.getMessage())) return -1; throw e; }
+                        }
+                        @Override
+                        public int available() throws IOException {
+                            try { return pin.available(); }
+                            catch (IOException e) { if ("Pipe closed".equals(e.getMessage())) return 0; throw e; }
+                        }
+                        @Override
+                        public void close() throws IOException {
+                            pin.close();
+                        }
+                    };
+
                     dockerTerminalService.dockerClient.execStartCmd(execCreate.getId())
                         .withTty(true)
-                        .withStdIn(pin)
+                        .withStdIn(safePin)
                         .exec(new ResultCallback.Adapter<Frame>() {
                             @Override
                             public void onNext(Frame frame) {
@@ -126,6 +178,15 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                 try { out.close(); } catch (IOException ignored) {}
             }
             try { pin.close(); } catch (IOException ignored) {}
+            
+            List<String> sessions = projectSessions.get(projectId);
+            if (sessions != null) {
+                sessions.remove(wsSessionId);
+                if (sessions.isEmpty()) {
+                    projectSessions.remove(projectId);
+                }
+            }
+            
             log.info("WebSocket disconnected: session={}", wsSessionId);
         });
 

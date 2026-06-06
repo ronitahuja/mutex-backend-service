@@ -59,6 +59,35 @@ public class OtpService {
             });
     }
 
+    public Mono<Void> sendProjectInvitation(String email, String projectId, String projectName) {
+        return Mono.fromRunnable(() -> {
+            log.info("===========================================");
+            log.info("DEVELOPMENT INVITATION for {}: Project {}", email, projectName);
+            log.info("Link: http://localhost:5173/interview/{}", projectId);
+            log.info("===========================================");
+
+            try {
+                SimpleMailMessage message = new SimpleMailMessage();
+                message.setFrom(fromEmail);
+                message.setTo(email);
+                message.setSubject("You're invited to a coding challenge: " + projectName);
+                message.setText(
+                    "Hello!\n\n" +
+                    "You have been invited to complete a coding challenge: " + projectName + ".\n\n" +
+                    "Please click the link below to start:\n" +
+                    "http://localhost:5173/interview/" + projectId + "\n\n" +
+                    "Good luck!\n\n" +
+                    "- Mutex Team"
+                );
+                mailSender.send(message);
+                log.info("Invitation email sent to {}", email);
+            } catch (Exception e) {
+                log.error("Failed to send invitation email to {}: {}", email, e.getMessage());
+                log.warn("Could not send real email. Please use the link logged above to continue testing.");
+            }
+        }).subscribeOn(Schedulers.boundedElastic()).then();
+    }
+
     private void sendEmail(String to, String otp, String purpose) {
         // ALWAYS log OTP in development mode so you can easily test without real email!
         log.info("===========================================");

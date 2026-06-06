@@ -115,7 +115,7 @@ public class ProjectService {
                 if (request.tags() != null) project.setTags(request.tags());
                 if (request.language() != null) project.setLanguage(request.language());
                 if (request.category() != null) project.setCategory(request.category());
-                if (request.s3Key() != null) project.setS3Key(request.s3Key());
+                if (request.s3Key() != null && !request.s3Key().isEmpty()) project.setS3Key(request.s3Key());
                 if (request.estimatedMinutes() > 0) project.setEstimatedMinutes(request.estimatedMinutes());
                 if (request.dockerImage() != null) project.setDockerImage(request.dockerImage());
                 if (request.startCommand() != null) project.setStartCommand(request.startCommand());
@@ -161,9 +161,11 @@ public class ProjectService {
                                 }))
                                 .flatMap(access -> {
                                     access.setActive(true);
+                                    access.setStartedAt(null);
+                                    access.setOtpVerified(false);
                                     return projectAccessRepository.save(access);
                                 })
-                                .then(otpService.sendOtp(email, "project-access:" + projectId))
+                                .then(otpService.sendProjectInvitation(email, projectId, project.getName()))
                         )
                     )
                     .then();

@@ -10,5 +10,6 @@ import reactor.core.publisher.Mono;
 public interface ProjectSessionRepository extends ReactiveMongoRepository<ProjectSession, String> {
     Flux<ProjectSession> findByUserId(String userId);
     Flux<ProjectSession> findByUserIdAndStatus(String userId, String status);
+    Flux<ProjectSession> findByTemplateIdAndStatus(String templateId, String status);
     Mono<Long> countByUserId(String userId);
 }

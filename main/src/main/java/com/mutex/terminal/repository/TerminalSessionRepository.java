@@ -12,4 +12,5 @@ public interface TerminalSessionRepository extends ReactiveMongoRepository<Termi
     Mono<TerminalSession> findByContainerId(String containerId);
     Flux<TerminalSession> findByStatus(String status);
     Flux<TerminalSession> findByUserId(String userId);
+    Flux<TerminalSession> findByProjectIdAndStatus(String projectId, String status);
 }

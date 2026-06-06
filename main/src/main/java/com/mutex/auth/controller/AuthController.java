@@ -73,6 +73,15 @@ public class AuthController {
             .map(resp -> ApiResponse.success("OTP sent", resp));
     }
 
+    @PostMapping("/send-candidate-otp")
+    @Operation(summary = "Send OTP to candidate for a specific project")
+    public Mono<ApiResponse<AuthResponse>> sendCandidateOtp(
+            @RequestParam String email,
+            @RequestParam String projectId) {
+        return authService.sendCandidateOtp(email, projectId)
+            .map(resp -> ApiResponse.success("OTP sent", resp));
+    }
+
     @PostMapping("/login/candidate")
     @Operation(summary = "Login as candidate for an interview project")
     public Mono<ApiResponse<LoginResponse>> loginCandidate(

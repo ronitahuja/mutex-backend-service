@@ -3,6 +3,8 @@ package com.mutex.terminal.service;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
+import com.github.dockerjava.api.command.PullImageResultCallback;
+import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.*;
 import com.mutex.terminal.model.TerminalSession;
 import com.mutex.terminal.repository.TerminalSessionRepository;
@@ -40,6 +42,7 @@ public class DockerTerminalService {
     public final DockerClient dockerClient;
     private final TerminalSessionRepository terminalSessionRepository;
     private final LocalStorageService localStorageService;
+    private final com.mutex.project.repository.ProjectSessionRepository projectSessionRepository;
 
     @Value("${docker.container.memory-mb:512}")
     private int memoryMb;
@@ -51,11 +54,25 @@ public class DockerTerminalService {
     private int idleTimeoutMinutes;
 
     public Mono<TerminalSession> createAndStartContainer(String projectId, String userId,
-                                                           String dockerImage, String s3Key) {
+                                                         String dockerImage, String s3Key) {
         return Mono.fromCallable(() -> {
             String containerName = "mutex-" + projectId.substring(0, Math.min(8, projectId.length()))
-                + "-" + System.currentTimeMillis();
+                + "-" + System.currentTimeMillis() 
+                + "-" + java.util.UUID.randomUUID().toString().substring(0, 6);
             String image = dockerImage != null ? dockerImage : "node:20-alpine";
+
+            try {
+                dockerClient.inspectImageCmd(image).exec();
+            } catch (NotFoundException e) {
+                log.info("Image {} not found locally, pulling...", image);
+                try {
+                    dockerClient.pullImageCmd(image).exec(new PullImageResultCallback()).awaitCompletion();
+                    log.info("Successfully pulled image {}", image);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Interrupted while pulling image " + image, ie);
+                }
+            }
 
             // Create container with resource limits
             CreateContainerResponse container = dockerClient.createContainerCmd(image)
@@ -85,35 +102,7 @@ public class DockerTerminalService {
 
             // Copy files into container from S3 zip
             if (s3Key != null && !s3Key.isEmpty()) {
-                try (InputStream s3Stream = localStorageService.getFileStream(s3Key)) {
-                    ByteArrayOutputStream tarBaos = new ByteArrayOutputStream();
-                    try (TarArchiveOutputStream tarOut = new TarArchiveOutputStream(tarBaos);
-                         ZipArchiveInputStream zipIn = new ZipArchiveInputStream(s3Stream)) {
-                        
-                        tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
-                        ZipArchiveEntry zipEntry;
-                        while ((zipEntry = zipIn.getNextEntry()) != null) {
-                            if (zipEntry.isDirectory()) continue; // Docker handles parent dirs automatically
-                            
-                            byte[] content = zipIn.readAllBytes();
-                            TarArchiveEntry tarEntry = new TarArchiveEntry(zipEntry.getName());
-                            tarEntry.setSize(content.length);
-                            tarOut.putArchiveEntry(tarEntry);
-                            tarOut.write(content);
-                            tarOut.closeArchiveEntry();
-                        }
-                    }
-                    byte[] tarBytes = tarBaos.toByteArray();
-                    if (tarBytes.length > 0) {
-                        dockerClient.copyArchiveToContainerCmd(containerId)
-                            .withRemotePath("/workspace")
-                            .withTarInputStream(new ByteArrayInputStream(tarBytes))
-                            .exec();
-                        log.info("Successfully copied S3 template to container {}", containerId);
-                    }
-                } catch (Exception e) {
-                    log.error("Failed to copy S3 template to container: {}", e.getMessage(), e);
-                }
+                extractS3ZipToContainerSync(containerId, s3Key);
             }
 
             return containerId;
@@ -309,7 +298,7 @@ public class DockerTerminalService {
 
     public Mono<List<String>> getFileTree(String projectId) {
         return terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
-            .flatMap(session -> execCommand(session.getContainerId(), "cd /workspace && find . -type f | grep -vE '/\\.|/__pycache__/|/node_modules/|/venv/|/env/|\\.pyc$|\\.class$' | sed 's|^./||'"))
+            .flatMap(session -> execCommand(session.getContainerId(), "cd /workspace && find . -type f | sed 's|^./||'"))
             .map(output -> {
                 if (output == null || output.trim().isEmpty() || output.startsWith("Error executing command")) return List.of();
                 return Arrays.stream(output.split("\n"))
@@ -317,5 +306,69 @@ public class DockerTerminalService {
                         .filter(s -> !s.isEmpty())
                         .toList();
             });
+    }
+    public Mono<Void> syncFileUpdate(String templateId, String path, String content) {
+        return projectSessionRepository.findByTemplateIdAndStatus(templateId, "ACTIVE")
+            .flatMap(session -> terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+            .flatMap(ts -> Mono.fromRunnable(() -> {
+                ProjectFile file = ProjectFile.builder().path(path).content(content).isDirectory(false).build();
+                copyFileToContainer(ts.getContainerId(), file);
+            }).subscribeOn(Schedulers.boundedElastic())
+            .onErrorResume(e -> {
+                log.error("Failed to sync file update to container {}: {}", ts.getContainerId(), e.getMessage());
+                return Mono.empty();
+            }))
+            .then();
+    }
+
+    public Mono<Void> syncFileDelete(String templateId, String path) {
+        return projectSessionRepository.findByTemplateIdAndStatus(templateId, "ACTIVE")
+            .flatMap(session -> terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+            .flatMap(ts -> Mono.fromCallable(() -> {
+                ExecCreateCmdResponse exec = dockerClient.execCreateCmd(ts.getContainerId())
+                    .withCmd("rm", "-rf", "/workspace/" + path)
+                    .exec();
+                dockerClient.execStartCmd(exec.getId()).start().awaitCompletion();
+                return ts;
+            }).subscribeOn(Schedulers.boundedElastic())
+            .onErrorResume(e -> {
+                log.error("Failed to sync file delete to container {}: {}", ts.getContainerId(), e.getMessage());
+                return Mono.empty();
+            }))
+            .then();
+    }
+    public Mono<Void> extractS3ZipToContainer(String containerId, String s3Key) {
+        return Mono.fromRunnable(() -> extractS3ZipToContainerSync(containerId, s3Key))
+                   .subscribeOn(Schedulers.boundedElastic())
+                   .then();
+    }
+
+    private void extractS3ZipToContainerSync(String containerId, String s3Key) {
+        try {
+            execQuiet(containerId, "mkdir", "-p", "/workspace");
+            
+            try (InputStream s3Stream = localStorageService.getFileStream(s3Key)) {
+                byte[] zipBytes = s3Stream.readAllBytes();
+                
+                ByteArrayOutputStream tarBaos = new ByteArrayOutputStream();
+                try (TarArchiveOutputStream tarOut = new TarArchiveOutputStream(tarBaos)) {
+                    TarArchiveEntry tarEntry = new TarArchiveEntry("project.zip");
+                    tarEntry.setSize(zipBytes.length);
+                    tarOut.putArchiveEntry(tarEntry);
+                    tarOut.write(zipBytes);
+                    tarOut.closeArchiveEntry();
+                }
+                
+                dockerClient.copyArchiveToContainerCmd(containerId)
+                    .withRemotePath("/workspace")
+                    .withTarInputStream(new ByteArrayInputStream(tarBaos.toByteArray()))
+                    .exec();
+                    
+                execQuiet(containerId, "sh", "-c", "cd /workspace && unzip -oq project.zip && rm project.zip");
+                log.info("Successfully synced S3 template to container {}", containerId);
+            }
+        } catch (Exception e) {
+            log.error("Failed to sync S3 template to container {}: {}", containerId, e.getMessage(), e);
+        }
     }
 }

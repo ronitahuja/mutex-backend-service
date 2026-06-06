@@ -84,4 +84,93 @@ public class LocalStorageService {
         }
         return null;
     }
+    /**
+     * Save a recording chunk (.webm blob) to local storage.
+     * Path: storage/recordings/{projectId}/{email}/{chunkId}.webm
+     */
+    public Mono<String> saveRecordingChunk(String projectId, String userEmail, String chunkId, FilePart filePart) {
+        String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
+        String key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
+        Path dir = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail);
+        dir.toFile().mkdirs();
+        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, chunkId + ".webm");
+        return filePart.transferTo(filePath).thenReturn(key);
+    }
+
+    /**
+     * Get the File object for a recording chunk by its s3Key.
+     */
+    public java.io.File getRecordingFile(String s3Key) {
+        return Paths.get(STORAGE_DIR, s3Key).toFile();
+    }
+
+    public Mono<Void> updateFileInZip(String key, String filePath, String content) {
+        return Mono.fromCallable(() -> {
+            Path path = Paths.get(STORAGE_DIR, key);
+            File tempFile = File.createTempFile("tempZip", ".zip");
+            boolean fileFoundAndReplaced = false;
+
+            try (ZipInputStream zin = new ZipInputStream(new FileInputStream(path.toFile()));
+                 java.util.zip.ZipOutputStream zout = new java.util.zip.ZipOutputStream(new FileOutputStream(tempFile))) {
+                
+                ZipEntry entry = zin.getNextEntry();
+                while (entry != null) {
+                    if (entry.getName().equals(filePath)) {
+                        zout.putNextEntry(new ZipEntry(filePath));
+                        zout.write(content.getBytes(StandardCharsets.UTF_8));
+                        zout.closeEntry();
+                        fileFoundAndReplaced = true;
+                    } else {
+                        zout.putNextEntry(new ZipEntry(entry.getName()));
+                        byte[] buffer = new byte[4096];
+                        int len;
+                        while ((len = zin.read(buffer)) > 0) {
+                            zout.write(buffer, 0, len);
+                        }
+                        zout.closeEntry();
+                    }
+                    zin.closeEntry();
+                    entry = zin.getNextEntry();
+                }
+
+                if (!fileFoundAndReplaced) {
+                    zout.putNextEntry(new ZipEntry(filePath));
+                    zout.write(content.getBytes(StandardCharsets.UTF_8));
+                    zout.closeEntry();
+                }
+            }
+
+            java.nio.file.Files.move(tempFile.toPath(), path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return null;
+        }).then();
+    }
+
+    public Mono<Void> deleteFileFromZip(String key, String filePath) {
+        return Mono.fromCallable(() -> {
+            Path path = Paths.get(STORAGE_DIR, key);
+            File tempFile = File.createTempFile("tempZip", ".zip");
+
+            try (ZipInputStream zin = new ZipInputStream(new FileInputStream(path.toFile()));
+                 java.util.zip.ZipOutputStream zout = new java.util.zip.ZipOutputStream(new FileOutputStream(tempFile))) {
+                
+                ZipEntry entry = zin.getNextEntry();
+                while (entry != null) {
+                    if (!entry.getName().equals(filePath) && !entry.getName().startsWith(filePath + "/")) {
+                        zout.putNextEntry(new ZipEntry(entry.getName()));
+                        byte[] buffer = new byte[4096];
+                        int len;
+                        while ((len = zin.read(buffer)) > 0) {
+                            zout.write(buffer, 0, len);
+                        }
+                        zout.closeEntry();
+                    }
+                    zin.closeEntry();
+                    entry = zin.getNextEntry();
+                }
+            }
+
+            java.nio.file.Files.move(tempFile.toPath(), path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return null;
+        }).then();
+    }
 }

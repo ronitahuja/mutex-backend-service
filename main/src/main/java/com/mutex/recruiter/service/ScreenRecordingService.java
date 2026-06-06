@@ -18,16 +18,18 @@ public class ScreenRecordingService {
     private final ScreenRecordingRepository screenRecordingRepository;
 
     public Mono<Map<String, String>> generateUploadUrl(String projectId, String userEmail, String chunkId) {
-        String s3Key = "recordings/" + projectId + "/" + userEmail + "/" + chunkId + ".webm";
-        // Point to a local backend endpoint that will handle the multipart upload
-        String url = "/api/recruiter/recordings/upload/" + chunkId;
+        String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
+        String s3Key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
+        // The frontend will POST to this URL with the webm blob as multipart
+        String url = "/api/recruiter/recordings/upload?projectId=" + projectId 
+                   + "&userEmail=" + userEmail + "&chunkId=" + chunkId;
         return Mono.just(Map.of("uploadUrl", url, "s3Key", s3Key));
     }
 
     public Mono<Map<String, String>> generateViewUrl(String s3Key) {
-        // Point to a local backend endpoint that will serve the recording
-        String url = "/api/recruiter/recordings/view?key=" + s3Key;
-        return Mono.just(Map.of("viewUrl", url, "s3Key", s3Key));
+        // The frontend will GET this URL to stream the video
+        String url = "/api/recruiter/recordings/view?key=" + java.net.URLEncoder.encode(s3Key, java.nio.charset.StandardCharsets.UTF_8);
+        return Mono.just(Map.of("url", url, "s3Key", s3Key));
     }
 
     public Mono<ScreenRecording> completeRecording(String projectId, String userEmail) {

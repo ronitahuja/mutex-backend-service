@@ -7,6 +7,7 @@ import com.mutex.project.dto.ProjectResponse;
 import com.mutex.project.model.ProjectSession;
 import com.mutex.project.repository.ProjectSessionRepository;
 import com.mutex.project.repository.ProjectRepository;
+import com.mutex.auth.repository.PracticeUserRepository;
 import com.mutex.recruiter.repository.ProjectAccessRepository;
 import com.mutex.terminal.service.DockerTerminalService;
 import lombok.RequiredArgsConstructor;
@@ -26,6 +27,7 @@ public class ProjectSessionService {
     private final ProjectRepository projectRepository; // The unified master projects
     private final DockerTerminalService dockerTerminalService;
     private final ProjectAccessRepository projectAccessRepository;
+    private final PracticeUserRepository practiceUserRepository;
 
     public Mono<ProjectResponse> createProjectSession(CreateProjectRequest request, String userId, String userRole) {
         if (request.templateId() != null && !request.templateId().isEmpty()) {
@@ -78,12 +80,16 @@ public class ProjectSessionService {
                 if (!session.getUserId().equals(userId)) {
                     return Mono.error(ApiException.forbidden("Access denied"));
                 }
-                if ("CANDIDATE".equals(session.getUserRole()) && session.getTemplateId() != null) {
+                // For candidates with an active interview session, check if time has expired
+                if ("CANDIDATE".equals(session.getUserRole()) 
+                        && session.getTemplateId() != null
+                        && "ACTIVE".equals(session.getStatus())) {
                     return projectAccessRepository.findByRecruiterProjectIdAndUserEmail(session.getTemplateId(), userId)
                         .flatMap(access -> projectRepository.findById(session.getTemplateId())
                             .flatMap(template -> {
                                 if (access.getStartedAt() != null && template.getEstimatedMinutes() > 0) {
-                                    long minutesPassed = java.time.temporal.ChronoUnit.MINUTES.between(access.getStartedAt(), LocalDateTime.now());
+                                    long minutesPassed = java.time.temporal.ChronoUnit.MINUTES.between(access.getStartedAt(), java.time.LocalDateTime.now());
+                                    log.info("Candidate {} time check: {}min passed of {}min allowed", userId, minutesPassed, template.getEstimatedMinutes());
                                     if (minutesPassed >= template.getEstimatedMinutes()) {
                                         return Mono.error(ApiException.forbidden("Interview time has expired."));
                                     }
@@ -141,6 +147,21 @@ public class ProjectSessionService {
                 if (!session.getUserId().equals(userId)) {
                     return Mono.error(ApiException.forbidden("Access denied"));
                 }
+                
+                if ("PRACTICE".equals(session.getUserRole()) && session.getTemplateId() != null) {
+                    return practiceUserRepository.findById(userId)
+                        .flatMap(user -> projectAccessRepository.findByRecruiterProjectIdAndUserEmail(session.getTemplateId(), user.getEmail()))
+                        .flatMap(access -> {
+                            if (!access.isActive()) {
+                                return Mono.error(ApiException.forbidden("contact admin ur access is revoked"));
+                            }
+                            session.setStatus("SUBMITTED");
+                            session.setSubmittedAt(LocalDateTime.now());
+                            session.setUpdatedAt(LocalDateTime.now());
+                            return projectSessionRepository.save(session);
+                        });
+                }
+
                 session.setStatus("SUBMITTED");
                 session.setSubmittedAt(LocalDateTime.now());
                 session.setUpdatedAt(LocalDateTime.now());
