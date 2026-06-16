@@ -42,7 +42,7 @@ public class AdminController {
                 .flatMap(key ->
                         projectService.getProjectById(id, true, null)
                                 .flatMap(existing -> {
-                                    existing.setS3Key(key);
+                                    existing.setProjectS3Key(key);
                                     return projectService.saveProject(existing);
                                 })
                                 .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
@@ -118,12 +118,11 @@ public class AdminController {
                     if (project.getReadme() != null) existing.setReadme(project.getReadme());
                     if (project.getDifficulty() != null) existing.setDifficulty(project.getDifficulty());
                     if (project.getTags() != null) existing.setTags(project.getTags());
-                    if (project.getLanguage() != null) existing.setLanguage(project.getLanguage());
+                    if (project.getLanguages() != null) existing.setLanguages(project.getLanguages());
                     if (project.getCategory() != null) existing.setCategory(project.getCategory());
-                    if (project.getS3Key() != null) existing.setS3Key(project.getS3Key());
+                    if (project.getProjectS3Key() != null) existing.setProjectS3Key(project.getProjectS3Key());
                     if (project.getTestCases() != null) existing.setTestCases(project.getTestCases());
-                    if (project.getDockerImage() != null) existing.setDockerImage(project.getDockerImage());
-                    if (project.getStartCommand() != null) existing.setStartCommand(project.getStartCommand());
+                    if (project.getDockerFilePath() != null) existing.setDockerFilePath(project.getDockerFilePath());
                     if (project.getEstimatedMinutes() > 0) existing.setEstimatedMinutes(project.getEstimatedMinutes());
                     if (project.getOrder() >= 0) existing.setOrder(project.getOrder());
                     if (project.getStatus() != null) existing.setStatus(project.getStatus());
@@ -216,7 +215,12 @@ public class AdminController {
 
     @DeleteMapping("/recruiters/{id}")
     public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id) {
-        return recruiterUserRepository.deleteById(id)
+        return recruiterUserRepository.findById(id)
+                .doOnNext(r -> {
+                    r.setActive(0);
+                    r.setCompanyEmail(r.getCompanyEmail() + "_deleted_" + System.currentTimeMillis());
+                })
+                .flatMap(recruiterUserRepository::save)
                 .thenReturn(ApiResponse.success("Recruiter removed", null));
     }
 

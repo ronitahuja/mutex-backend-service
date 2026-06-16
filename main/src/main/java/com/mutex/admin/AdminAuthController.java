@@ -98,7 +98,12 @@ public class AdminAuthController {
         if (id.equals(requesterId)) {
             return Mono.error(ApiException.badRequest("You cannot remove yourself"));
         }
-        return adminUserRepository.deleteById(id)
+        return adminUserRepository.findById(id)
+                .doOnNext(admin -> {
+                    admin.setActive(0);
+                    admin.setEmail(admin.getEmail() + "_deleted_" + System.currentTimeMillis());
+                })
+                .flatMap(adminUserRepository::save)
                 .thenReturn(ApiResponse.success("Admin removed", null));
     }
 

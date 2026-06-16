@@ -15,9 +15,11 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 @Document(collection = "terminal_sessions")
 public class TerminalSession {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
-    private String projectId;
+    private String sessionId;
     private String userId;
     private String containerId;
     private String containerName;

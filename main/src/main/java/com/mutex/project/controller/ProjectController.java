@@ -125,11 +125,11 @@ public class ProjectController {
             Authentication authentication) {
         return projectSessionService.getProjectSessionById(id, authentication.getName())
                 .map(p -> {
-                    if (p.s3Key() == null) {
+                    if (p.projectS3Key() == null) {
                         throw ApiException.notFound("No S3 key for this project");
                     }
                     try {
-                        InputStreamResource resource = new InputStreamResource(localStorageService.getFileStream(p.s3Key()));
+                        InputStreamResource resource = new InputStreamResource(localStorageService.getFileStream(p.projectS3Key()));
                         return ResponseEntity.ok()
                                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + id + ".zip\"")
                                 .contentType(MediaType.parseMediaType("application/zip"))

@@ -36,6 +36,7 @@ public class ProjectService {
     private final ScreenRecordingRepository screenRecordingRepository;
     private final OtpService otpService;
     private final EncryptionUtil encryptionUtil;
+    private final com.mutex.terminal.service.DockerTerminalService dockerTerminalService;
 
     // ─── MASTER PROJECT CRUD ───────────────────────────────────────────────
 
@@ -48,18 +49,29 @@ public class ProjectService {
                 .readme(request.readme())
                 .difficulty(request.difficulty() != null ? request.difficulty() : "MEDIUM")
                 .tags(request.tags() != null ? request.tags() : new ArrayList<>())
-                .language(request.language() != null ? request.language() : "javascript")
+                .languages(request.languages() != null ? request.languages() : List.of("JavaScript"))
                 .category(request.category() != null ? request.category() : "fullstack")
-                .s3Key(request.s3Key())
+                .projectS3Key(request.projectS3Key())
                 .estimatedMinutes(request.estimatedMinutes())
-                .dockerImage(request.dockerImage() != null ? request.dockerImage() : "node:20-alpine")
-                .startCommand(request.startCommand())
+                .dockerFilePath(request.dockerFilePath() != null ? request.dockerFilePath() : "Dockerfile")
                 .testCases(request.testCases())
                 .status("ACTIVE")
                 .createdAt(LocalDateTime.now())
                 .updatedAt(LocalDateTime.now())
                 .build();
-        return projectRepository.save(project);
+        return projectRepository.save(project)
+                .doOnNext(savedProject -> {
+                    if (savedProject.getProjectS3Key() != null && !savedProject.getProjectS3Key().isEmpty()) {
+                        dockerTerminalService.buildDockerImage(
+                                "mutex-template-" + savedProject.getId().toLowerCase(), 
+                                savedProject.getProjectS3Key(), 
+                                savedProject.getDockerFilePath()
+                        ).subscribe(
+                                null,
+                                e -> log.error("Failed to build docker image for project " + savedProject.getId(), e)
+                        );
+                    }
+                });
     }
 
     public Mono<Project> saveProject(Project project) {
@@ -113,28 +125,49 @@ public class ProjectService {
                     if (request.readme() != null) project.setReadme(request.readme());
                     if (request.difficulty() != null) project.setDifficulty(request.difficulty());
                     if (request.tags() != null) project.setTags(request.tags());
-                    if (request.language() != null) project.setLanguage(request.language());
+                    if (request.languages() != null) project.setLanguages(request.languages());
                     if (request.category() != null) project.setCategory(request.category());
-                    if (request.s3Key() != null && !request.s3Key().isEmpty()) project.setS3Key(request.s3Key());
+                    if (request.projectS3Key() != null && !request.projectS3Key().isEmpty()) project.setProjectS3Key(request.projectS3Key());
                     if (request.estimatedMinutes() > 0) project.setEstimatedMinutes(request.estimatedMinutes());
-                    if (request.dockerImage() != null) project.setDockerImage(request.dockerImage());
-                    if (request.startCommand() != null) project.setStartCommand(request.startCommand());
+                    if (request.dockerFilePath() != null) project.setDockerFilePath(request.dockerFilePath());
                     if (request.testCases() != null) project.setTestCases(request.testCases());
                     project.setUpdatedAt(LocalDateTime.now());
-                    return projectRepository.save(project);
+                    return projectRepository.save(project)
+                            .doOnNext(savedProject -> {
+                                if (savedProject.getProjectS3Key() != null && !savedProject.getProjectS3Key().isEmpty()) {
+                                    dockerTerminalService.buildDockerImage(
+                                            "mutex-template-" + savedProject.getId().toLowerCase(), 
+                                            savedProject.getProjectS3Key(), 
+                                            savedProject.getDockerFilePath()
+                                    ).subscribe(
+                                            null,
+                                            e -> log.error("Failed to build docker image for project " + savedProject.getId(), e)
+                                    );
+                                }
+                            });
                 });
     }
 
     public Mono<Void> deleteProject(String projectId, boolean isPublic, String ownerId) {
         return getProjectById(projectId, isPublic, ownerId)
                 .flatMap(project -> {
+                    project.setActive(0);
                     if (isPublic) {
-                        return projectRepository.deleteById(projectId);
+                        return projectRepository.save(project).then();
                     } else {
-                        return projectAccessRepository.deleteByRecruiterProjectId(projectId)
-                                .then(screenRecordingRepository.deleteByRecruiterProjectId(projectId))
-                                .then(userLLMSettingsRepository.deleteByRecruiterProjectId(projectId))
-                                .then(projectRepository.deleteById(projectId));
+                        return projectRepository.save(project)
+                                .then(projectAccessRepository.findByRecruiterProjectId(projectId)
+                                        .doOnNext(a -> a.setActive(0))
+                                        .flatMap(projectAccessRepository::save)
+                                        .then())
+                                .then(screenRecordingRepository.findByRecruiterProjectId(projectId)
+                                        .doOnNext(s -> s.setActive(0))
+                                        .flatMap(screenRecordingRepository::save)
+                                        .then())
+                                .then(userLLMSettingsRepository.findByRecruiterProjectId(projectId)
+                                        .doOnNext(u -> u.setActive(0))
+                                        .flatMap(userLLMSettingsRepository::save)
+                                        .then());
                     }
                 });
     }
@@ -154,13 +187,13 @@ public class ProjectService {
                                                                 .recruiterProjectId(projectId)
                                                                 .userEmail(email)
                                                                 .otpVerified(false)
-                                                                .active(true)
+                                                                .active(1)
                                                                 .grantedAt(LocalDateTime.now())
                                                                 .build();
                                                         return projectAccessRepository.save(access);
                                                     }))
                                                     .flatMap(access -> {
-                                                        access.setActive(true);
+                                                        access.setActive(1);
                                                         access.setStartedAt(null);
                                                         access.setOtpVerified(false);
                                                         return projectAccessRepository.save(access);
@@ -177,7 +210,7 @@ public class ProjectService {
                 .then(projectAccessRepository.findByRecruiterProjectIdAndUserEmail(projectId, email))
                 .switchIfEmpty(Mono.error(ApiException.notFound("Access not found")))
                 .flatMap(access -> {
-                    access.setActive(false);
+                    access.setActive(0);
                     return projectAccessRepository.save(access);
                 })
                 .then();
@@ -248,7 +281,9 @@ public class ProjectService {
                 .flatMap(recording -> {
                     List<String> keys = recording.getS3ChunkKeys() != null
                             ? new ArrayList<>(recording.getS3ChunkKeys()) : new ArrayList<>();
-                    keys.add(request.chunkKey());
+                    if (!keys.contains(request.chunkKey())) {
+                        keys.add(request.chunkKey());
+                    }
                     recording.setS3ChunkKeys(keys);
                     recording.setTotalSizeBytes(recording.getTotalSizeBytes() + request.chunkSizeBytes());
                     return screenRecordingRepository.save(recording);

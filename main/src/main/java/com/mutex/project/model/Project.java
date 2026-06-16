@@ -17,6 +17,8 @@ import java.util.Map;
 @AllArgsConstructor
 @Document(collection = "projects")
 public class Project {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
 
@@ -31,14 +33,14 @@ public class Project {
     private String readme;
     private String difficulty; // EASY, MEDIUM, HARD
     private List<String> tags; // ["frontend", "react", "javascript"]
-    private String language;
+    private List<String> languages; // ["JavaScript", "Python"]
     private String category; // frontend, backend, fullstack
-    private String s3Key; // AWS S3 key for the uploaded zip file
+    private String projectS3Key; // AWS S3 key for the uploaded zip file
 
     // Execution details
     private Map<String, Object> testCases; // JSON test cases
-    private String dockerImage; // e.g. node:20-alpine
-    private String startCommand; // e.g. npm start
+    @Builder.Default
+    private String dockerFilePath = "Dockerfile"; // Path to Dockerfile within the zip
     private int estimatedMinutes;
 
     // Metadata

@@ -14,10 +14,13 @@ import java.util.List;
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
-@Document(collection = "screen_recordings")
+@Document(collection = "video_recordings")
 public class ScreenRecording {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
+    private String recruiterId;
     private String recruiterProjectId;
     private String userEmail;
     private List<String> s3ChunkKeys;

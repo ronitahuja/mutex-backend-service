@@ -8,15 +8,14 @@ import java.util.Map;
 public record CreateRecruiterProjectRequest(
         @NotBlank String name,
         String description,
-        String templateId,
-        String dockerImage,
-        String startCommand,
+        String projectId,
+        String dockerFilePath,
         String readme,
         String difficulty,
         List<String> tags,
-        String language,
+        List<String> languages,
         String category,
-        String s3Key,
+        String projectS3Key,
         int estimatedMinutes,
         Map<String, Object> testCases
 ) {

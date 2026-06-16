@@ -16,6 +16,8 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 @Document(collection = "admin_users")
 public class AdminUser {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
 

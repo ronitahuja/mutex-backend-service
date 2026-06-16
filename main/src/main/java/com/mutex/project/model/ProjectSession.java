@@ -16,17 +16,19 @@ import java.util.Map;
 @AllArgsConstructor
 @Document(collection = "project_sessions")
 public class ProjectSession {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
     private String userId; // practice user or recruiter
     private String userRole; // PRACTICE or RECRUITER
-    private String templateId; // null if empty project
+    private String projectId; // null if empty project
     private String name;
     private String description;
-    private String s3Key; // AWS S3 key for the project's base code (from template)
+    private String projectS3Key; // AWS S3 key for the project's base code (from template)
     private Map<String, Object> testCases;
-    private String dockerImage;
-    private String startCommand;
+    @Builder.Default
+    private String dockerFilePath = "Dockerfile";
     @Builder.Default
     private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED
     @Builder.Default

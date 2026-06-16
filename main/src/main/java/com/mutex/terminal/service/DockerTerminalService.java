@@ -51,24 +51,40 @@ public class DockerTerminalService {
     @Value("${docker.container.idle-timeout-minutes:30}")
     private int idleTimeoutMinutes;
 
-    public Mono<TerminalSession> createAndStartContainer(String projectId, String userId,
-                                                         String dockerImage, String s3Key) {
+    public Mono<TerminalSession> createAndStartContainer(String sessionId, String userId,
+                                                         String imageTag, String dockerFilePath, String projectS3Key) {
         return Mono.fromCallable(() -> {
-                    String containerName = "mutex-" + projectId.substring(0, Math.min(8, projectId.length()))
+                    String containerName = "mutex-" + sessionId.substring(0, Math.min(8, sessionId.length()))
                             + "-" + System.currentTimeMillis()
                             + "-" + java.util.UUID.randomUUID().toString().substring(0, 6);
-                    String image = dockerImage != null ? dockerImage : "node:20-alpine";
+                    String image = imageTag != null ? imageTag : "node:20-alpine";
 
                     try {
                         dockerClient.inspectImageCmd(image).exec();
                     } catch (NotFoundException e) {
-                        log.info("Image {} not found locally, pulling...", image);
-                        try {
-                            dockerClient.pullImageCmd(image).exec(new PullImageResultCallback()).awaitCompletion();
-                            log.info("Successfully pulled image {}", image);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            throw new RuntimeException("Interrupted while pulling image " + image, ie);
+                        if (image.startsWith("mutex-") && projectS3Key != null && !projectS3Key.isEmpty() && dockerFilePath != null && !dockerFilePath.isEmpty()) {
+                            log.info("Image {} not found locally. Building on the fly...", image);
+                            try {
+                                buildDockerImage(image, projectS3Key, dockerFilePath).block();
+                                log.info("Successfully built image on the fly {}", image);
+                            } catch (Exception buildEx) {
+                                log.error("Failed to build image on the fly {}, falling back to node:20-alpine", image, buildEx);
+                                image = "node:20-alpine";
+                                try {
+                                    dockerClient.pullImageCmd(image).exec(new PullImageResultCallback()).awaitCompletion();
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                        } else {
+                            log.info("Image {} not found locally, pulling...", image);
+                            try {
+                                dockerClient.pullImageCmd(image).exec(new PullImageResultCallback()).awaitCompletion();
+                                log.info("Successfully pulled image {}", image);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException("Interrupted while pulling image " + image, ie);
+                            }
                         }
                     }
 
@@ -81,7 +97,6 @@ public class DockerTerminalService {
                             .withAttachStdout(true)
                             .withAttachStderr(true)
                             .withWorkingDir("/workspace")
-                            .withCmd("sh")
                             .withHostConfig(HostConfig.newHostConfig()
                                     .withMemory((long) memoryMb * 1024 * 1024)
                                     .withCpuQuota(cpuQuota)
@@ -90,17 +105,16 @@ public class DockerTerminalService {
                             .exec();
 
                     String containerId = container.getId();
-                    log.info("Created container {} for project {}", containerId, projectId);
+                    log.info("Created container {} for project {}", containerId, sessionId);
 
                     // Start the container
                     dockerClient.startContainerCmd(containerId).exec();
 
-                    // Create workspace directory
-                    execQuiet(containerId, "mkdir", "-p", "/workspace");
-
-                    // Copy files into container from S3 zip
-                    if (s3Key != null && !s3Key.isEmpty()) {
-                        extractS3ZipToContainerSync(containerId, s3Key);
+                    // Copy files into container from S3 zip only if it's NOT a prebuilt template image
+                    if (projectS3Key != null && !projectS3Key.isEmpty() && !image.startsWith("mutex-template-")) {
+                        // Create workspace directory
+                        execQuiet(containerId, "mkdir", "-p", "/workspace");
+                        extractS3ZipToContainerSync(containerId, projectS3Key);
                     }
 
                     return containerId;
@@ -108,10 +122,10 @@ public class DockerTerminalService {
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(containerId -> {
                     TerminalSession session = TerminalSession.builder()
-                            .projectId(projectId)
+                            .sessionId(sessionId)
                             .userId(userId)
                             .containerId(containerId)
-                            .containerName("mutex-" + projectId)
+                            .containerName("mutex-" + sessionId)
                             .status("RUNNING")
                             .createdAt(LocalDateTime.now())
                             .lastActivityAt(LocalDateTime.now())
@@ -289,24 +303,24 @@ public class DockerTerminalService {
                 );
     }
 
-    public Mono<Void> updateFileInContainer(String projectId, String path, String content) {
-        return terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
+    public Mono<Void> updateFileInContainer(String sessionId, String path, String content) {
+        return terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
                 .flatMap(session -> {
                     ProjectFile file = ProjectFile.builder().path(path).content(content).isDirectory(false).build();
                     return Mono.fromRunnable(() -> copyFileToContainer(session.getContainerId(), file));
                 });
     }
 
-    public Mono<String> getFileContent(String projectId, String path) {
-        return terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
+    public Mono<String> getFileContent(String sessionId, String path) {
+        return terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
                 .flatMap(session -> {
                     String safePath = path.replace("\"", "\\\"");
                     return execCommand(session.getContainerId(), "cat \"/workspace/" + safePath + "\"");
                 });
     }
 
-    public Mono<List<String>> getFileTree(String projectId) {
-        return terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
+    public Mono<List<String>> getFileTree(String sessionId) {
+        return terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
                 .flatMap(session -> execCommand(session.getContainerId(), "cd /workspace && find . -type f | sed 's|^./||'"))
                 .map(output -> {
                     if (output == null || output.trim().isEmpty() || output.startsWith("Error executing command"))
@@ -318,9 +332,9 @@ public class DockerTerminalService {
                 });
     }
 
-    public Mono<Void> syncFileUpdate(String templateId, String path, String content) {
-        return projectSessionRepository.findByTemplateIdAndStatus(templateId, "ACTIVE")
-                .flatMap(session -> terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+    public Mono<Void> syncFileUpdate(String sessionId, String path, String content) {
+        return projectSessionRepository.findByProjectIdAndStatus(sessionId, "ACTIVE")
+                .flatMap(session -> terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
                 .flatMap(ts -> Mono.fromRunnable(() -> {
                             ProjectFile file = ProjectFile.builder().path(path).content(content).isDirectory(false).build();
                             copyFileToContainer(ts.getContainerId(), file);
@@ -332,9 +346,9 @@ public class DockerTerminalService {
                 .then();
     }
 
-    public Mono<Void> syncFileDelete(String templateId, String path) {
-        return projectSessionRepository.findByTemplateIdAndStatus(templateId, "ACTIVE")
-                .flatMap(session -> terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+    public Mono<Void> syncFileDelete(String sessionId, String path) {
+        return projectSessionRepository.findByProjectIdAndStatus(sessionId, "ACTIVE")
+                .flatMap(session -> terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
                 .flatMap(ts -> Mono.fromCallable(() -> {
                             ExecCreateCmdResponse exec = dockerClient.execCreateCmd(ts.getContainerId())
                                     .withCmd("rm", "-rf", "/workspace/" + path)
@@ -349,17 +363,17 @@ public class DockerTerminalService {
                 .then();
     }
 
-    public Mono<Void> extractS3ZipToContainer(String containerId, String s3Key) {
-        return Mono.fromRunnable(() -> extractS3ZipToContainerSync(containerId, s3Key))
+    public Mono<Void> extractS3ZipToContainer(String containerId, String projectS3Key) {
+        return Mono.fromRunnable(() -> extractS3ZipToContainerSync(containerId, projectS3Key))
                 .subscribeOn(Schedulers.boundedElastic())
                 .then();
     }
 
-    private void extractS3ZipToContainerSync(String containerId, String s3Key) {
+    private void extractS3ZipToContainerSync(String containerId, String projectS3Key) {
         try {
             execQuiet(containerId, "mkdir", "-p", "/workspace");
 
-            try (InputStream s3Stream = localStorageService.getFileStream(s3Key)) {
+            try (InputStream s3Stream = localStorageService.getFileStream(projectS3Key)) {
                 byte[] zipBytes = s3Stream.readAllBytes();
 
                 ByteArrayOutputStream tarBaos = new ByteArrayOutputStream();
@@ -382,5 +396,61 @@ public class DockerTerminalService {
         } catch (Exception e) {
             log.error("Failed to sync S3 template to container {}: {}", containerId, e.getMessage(), e);
         }
+    }
+
+    public Mono<Void> buildDockerImage(String imageTag, String projectS3Key, String dockerFilePath) {
+        return Mono.fromRunnable(() -> {
+            java.nio.file.Path tempDir = null;
+            try {
+                // 1. Create a temporary directory
+                tempDir = java.nio.file.Files.createTempDirectory("mutex-build-" + java.util.UUID.randomUUID().toString());
+                
+                // 2. Extract S3 zip file to the temporary directory
+                try (InputStream s3Stream = localStorageService.getFileStream(projectS3Key);
+                     java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(s3Stream)) {
+                    
+                    java.util.zip.ZipEntry zipEntry;
+                    while ((zipEntry = zis.getNextEntry()) != null) {
+                        java.io.File newFile = new java.io.File(tempDir.toFile(), zipEntry.getName());
+                        if (zipEntry.isDirectory()) {
+                            newFile.mkdirs();
+                        } else {
+                            newFile.getParentFile().mkdirs();
+                            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(newFile)) {
+                                zis.transferTo(fos);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Check if dockerFilePath exists
+                java.io.File dockerFile = new java.io.File(tempDir.toFile(), dockerFilePath);
+                if (!dockerFile.exists()) {
+                    throw new RuntimeException("Dockerfile not found at path: " + dockerFilePath);
+                }
+
+                // 4. Build Docker image
+                log.info("Building Docker image {} from {}", imageTag, dockerFilePath);
+                
+                dockerClient.buildImageCmd(tempDir.toFile())
+                        .withDockerfile(dockerFile)
+                        .withTags(new java.util.HashSet<>(java.util.Collections.singletonList(imageTag)))
+                        .exec(new com.github.dockerjava.api.command.BuildImageResultCallback())
+                        .awaitImageId();
+                        
+                log.info("Successfully built Docker image {}", imageTag);
+
+            } catch (Exception e) {
+                log.error("Failed to build Docker image {}", imageTag, e);
+                throw new RuntimeException("Docker build failed", e);
+            } finally {
+                // Clean up the temporary directory
+                if (tempDir != null) {
+                    try {
+                        org.springframework.util.FileSystemUtils.deleteRecursively(tempDir);
+                    } catch (Exception ignored) {}
+                }
+            }
+        }).subscribeOn(Schedulers.boundedElastic()).then();
     }
 }

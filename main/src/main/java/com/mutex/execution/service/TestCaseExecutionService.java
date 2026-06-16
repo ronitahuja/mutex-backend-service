@@ -56,16 +56,20 @@ public class TestCaseExecutionService {
                                 .build());
                     }
 
+                    String projectId = session.getProjectId();
+                    String imageTag = (projectId != null && !projectId.isEmpty()) 
+                            ? "mutex-template-" + projectId.toLowerCase() 
+                            : "node:20-alpine";
                     long startTime = System.currentTimeMillis();
                     return dockerTerminalService.createAndStartContainer(
-                                    sessionId + "-test", userId, session.getDockerImage(), session.getS3Key())
+                                    sessionId + "-test", userId, imageTag, session.getDockerFilePath(), session.getProjectS3Key())
                             .flatMap(containerSession ->
                                     startProjectInContainer(containerSession.getContainerId(), session)
                                             .then(Flux.fromIterable(suite.getTests())
                                                     // Execute tests sequentially
-                                                    .concatMap(tc -> runTestCase(tc, containerSession.getContainerId()))
+                                                    .concatMap(tc -> this.runTestCase(tc, containerSession.getContainerId()))
                                                     .collectList()
-                                                    .flatMap(results -> {
+                                                    .flatMap((List<ExecutionResult.TestCaseResult> results) -> {
                                                         long elapsed = System.currentTimeMillis() - startTime;
                                                         int passed = (int) results.stream().filter(ExecutionResult.TestCaseResult::isPassed).count();
                                                         ExecutionResult result = ExecutionResult.builder()
@@ -94,13 +98,9 @@ public class TestCaseExecutionService {
     }
 
     private Mono<Void> startProjectInContainer(String containerId, ProjectSession session) {
-        if (session.getStartCommand() == null || session.getStartCommand().isEmpty()) {
-            return Mono.empty();
-        }
-        // Run command in background and wait a bit for server to spin up
-        return dockerTerminalService.execCommand(containerId, session.getStartCommand() + " &")
-                .then(Mono.delay(Duration.ofSeconds(3)))
-                .then();
+        // With custom Dockerfiles, the container's CMD or ENTRYPOINT handles starting the project.
+        // We just delay slightly to let it boot.
+        return Mono.delay(Duration.ofSeconds(3)).then();
     }
 
     private Mono<ExecutionResult.TestCaseResult> runTestCase(TestCase testCase, String containerId) {

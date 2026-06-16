@@ -15,11 +15,13 @@ import java.time.Instant;
 @AllArgsConstructor
 @Document(collection = "interview_chats")
 public class InterviewChat {
+    @Builder.Default
+    private int active = 1;
 
     @Id
     private String id;
 
-    private String templateId; // Recruiter's project ID
+    private String projectId; // Recruiter's project ID
     private String candidateEmail;
 
     private Sender sender;

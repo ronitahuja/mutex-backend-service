@@ -15,14 +15,14 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 @Document(collection = "project_access")
 public class ProjectAccess {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
     private String recruiterProjectId;
     private String userEmail; // candidate email
     @Builder.Default
     private boolean otpVerified = false;
-    @Builder.Default
-    private boolean active = true;
     @Builder.Default
     private LocalDateTime grantedAt = LocalDateTime.now();
     private LocalDateTime startedAt; // null until first successful OTP login

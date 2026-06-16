@@ -92,18 +92,23 @@ public class LocalStorageService {
      */
     public Mono<String> saveRecordingChunk(String projectId, String userEmail, String chunkId, FilePart filePart) {
         String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
-        String key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
+        String key = "recordings/" + projectId + "/" + safeEmail + "/recording.webm";
         Path dir = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail);
         dir.toFile().mkdirs();
-        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, chunkId + ".webm");
-        return filePart.transferTo(filePath).thenReturn(key);
+        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, "recording.webm");
+        return org.springframework.core.io.buffer.DataBufferUtils.write(
+                filePart.content(), 
+                filePath, 
+                java.nio.file.StandardOpenOption.CREATE, 
+                java.nio.file.StandardOpenOption.APPEND
+        ).thenReturn(key);
     }
 
     /**
-     * Get the File object for a recording chunk by its s3Key.
+     * Get the File object for a recording chunk by its recordingS3Key.
      */
-    public java.io.File getRecordingFile(String s3Key) {
-        return Paths.get(STORAGE_DIR, s3Key).toFile();
+    public java.io.File getRecordingFile(String recordingS3Key) {
+        return Paths.get(STORAGE_DIR, recordingS3Key).toFile();
     }
 
     public Mono<Void> updateFileInZip(String key, String filePath, String content) {

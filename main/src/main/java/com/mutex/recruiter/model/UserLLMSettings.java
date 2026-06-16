@@ -16,6 +16,8 @@ import java.util.List;
 @AllArgsConstructor
 @Document(collection = "user_llm_settings")
 public class UserLLMSettings {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
     private String recruiterProjectId;

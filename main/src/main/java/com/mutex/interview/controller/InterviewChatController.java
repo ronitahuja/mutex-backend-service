@@ -16,11 +16,11 @@ public class InterviewChatController {
 
     private final InterviewChatRepository chatRepository;
 
-    @GetMapping("/{templateId}/{candidateEmail}")
+    @GetMapping("/{projectId}/{candidateEmail}")
     public Flux<InterviewChat> getChatHistory(
-            @PathVariable String templateId,
+            @PathVariable String projectId,
             @PathVariable String candidateEmail) {
-        return chatRepository.findByTemplateIdAndCandidateEmailOrderByTimestampAsc(templateId, candidateEmail);
+        return chatRepository.findByProjectIdAndCandidateEmailOrderByTimestampAsc(projectId, candidateEmail);
     }
 
     @PostMapping

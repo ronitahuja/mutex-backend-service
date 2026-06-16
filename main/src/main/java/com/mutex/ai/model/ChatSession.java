@@ -17,6 +17,8 @@ import java.util.List;
 @AllArgsConstructor
 @Document(collection = "chat_sessions")
 public class ChatSession {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
     private String projectId;

@@ -8,9 +8,8 @@ import java.util.Map;
 public record CreateProjectRequest(
         @NotBlank String name,
         String description,
-        String templateId,
-        String dockerImage,
-        String startCommand,
+        String projectId,
+        String dockerFilePath,
         List<Map<String, Object>> files
 ) {
 }

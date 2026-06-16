@@ -155,10 +155,9 @@ public class ProjectGeneratorService {
                     .readme("## AI Generated Project")
                     .difficulty(difficulty != null ? difficulty : "MEDIUM")
                     .tags(new ArrayList<>())
-                    .language(language != null ? language : "javascript")
+                    .languages(language != null ? List.of(language) : List.of("JavaScript"))
                     .category(category != null ? category : "fullstack")
-                    .dockerImage(dockerImage != null ? dockerImage : "node:20-alpine")
-                    .startCommand((String) parsed.get("startCommand"))
+                    .dockerFilePath("Dockerfile")
                     .testCases((Map<String, Object>) parsed.get("testCases"))
                     .status("ACTIVE")
                     .order(99)
@@ -174,7 +173,7 @@ public class ProjectGeneratorService {
                         }
                         return createZipFromMemory(savedProject.getId(), projectFiles)
                                 .flatMap(key -> {
-                                    savedProject.setS3Key(key);
+                                    savedProject.setProjectS3Key(key);
                                     return projectRepository.save(savedProject);
                                 });
                     });

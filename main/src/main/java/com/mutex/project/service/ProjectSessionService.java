@@ -30,20 +30,19 @@ public class ProjectSessionService {
     private final PracticeUserRepository practiceUserRepository;
 
     public Mono<ProjectResponse> createProjectSession(CreateProjectRequest request, String userId, String userRole) {
-        if (request.templateId() != null && !request.templateId().isEmpty()) {
-            return projectRepository.findById(request.templateId())
+        if (request.projectId() != null && !request.projectId().isEmpty()) {
+            return projectRepository.findById(request.projectId())
                     .switchIfEmpty(Mono.error(ApiException.notFound("Project Template not found")))
                     .flatMap(template -> {
                         ProjectSession session = ProjectSession.builder()
                                 .userId(userId)
                                 .userRole(userRole)
-                                .templateId(template.getId())
+                                .projectId(template.getId())
                                 .name(request.name() != null ? request.name() : template.getName())
                                 .description(request.description() != null ? request.description() : template.getDescription())
-                                .s3Key(template.getS3Key())
+                                .projectS3Key(template.getProjectS3Key())
                                 .testCases(template.getTestCases())
-                                .dockerImage(template.getDockerImage())
-                                .startCommand(template.getStartCommand())
+                                .dockerFilePath(template.getDockerFilePath())
                                 .status("ACTIVE")
                                 .elapsedSeconds(0)
                                 .createdAt(LocalDateTime.now())
@@ -58,8 +57,7 @@ public class ProjectSessionService {
                     .userRole(userRole)
                     .name(request.name())
                     .description(request.description())
-                    .dockerImage(request.dockerImage() != null ? request.dockerImage() : "node:20-alpine")
-                    .startCommand(request.startCommand())
+                    .dockerFilePath(request.dockerFilePath() != null ? request.dockerFilePath() : "Dockerfile")
                     .status("ACTIVE")
                     .elapsedSeconds(0)
                     .createdAt(LocalDateTime.now())
@@ -82,10 +80,10 @@ public class ProjectSessionService {
                     }
                     // For candidates with an active interview session, check if time has expired
                     if ("CANDIDATE".equals(session.getUserRole())
-                            && session.getTemplateId() != null
+                            && session.getProjectId() != null
                             && "ACTIVE".equals(session.getStatus())) {
-                        return projectAccessRepository.findByRecruiterProjectIdAndUserEmail(session.getTemplateId(), userId)
-                                .flatMap(access -> projectRepository.findById(session.getTemplateId())
+                        return projectAccessRepository.findByRecruiterProjectIdAndUserEmail(session.getProjectId(), userId)
+                                .flatMap(access -> projectRepository.findById(session.getProjectId())
                                         .flatMap(template -> {
                                             if (access.getStartedAt() != null && template.getEstimatedMinutes() > 0) {
                                                 long minutesPassed = java.time.temporal.ChronoUnit.MINUTES.between(access.getStartedAt(), java.time.LocalDateTime.now());
@@ -148,11 +146,11 @@ public class ProjectSessionService {
                         return Mono.error(ApiException.forbidden("Access denied"));
                     }
 
-                    if ("PRACTICE".equals(session.getUserRole()) && session.getTemplateId() != null) {
+                    if ("PRACTICE".equals(session.getUserRole()) && session.getProjectId() != null) {
                         return practiceUserRepository.findById(userId)
-                                .flatMap(user -> projectAccessRepository.findByRecruiterProjectIdAndUserEmail(session.getTemplateId(), user.getEmail()))
+                                .flatMap(user -> projectAccessRepository.findByRecruiterProjectIdAndUserEmail(session.getProjectId(), user.getEmail()))
                                 .flatMap(access -> {
-                                    if (!access.isActive()) {
+                                    if (access.getActive() != 1) {
                                         return Mono.error(ApiException.forbidden("contact admin ur access is revoked"));
                                     }
                                     session.setStatus("SUBMITTED");
@@ -187,8 +185,8 @@ public class ProjectSessionService {
     private ProjectResponse toResponse(ProjectSession session) {
         return new ProjectResponse(
                 session.getId(), session.getUserId(), session.getUserRole(),
-                session.getTemplateId(), session.getName(), session.getDescription(),
-                session.getS3Key(), session.getDockerImage(), session.getStartCommand(),
+                session.getProjectId(), session.getName(), session.getDescription(),
+                session.getProjectS3Key(), session.getDockerFilePath(),
                 session.getStatus(), session.getElapsedSeconds(), session.getCreatedAt(),
                 session.getUpdatedAt(), session.getSubmittedAt()
         );

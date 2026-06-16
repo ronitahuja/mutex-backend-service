@@ -17,6 +17,8 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 @Document(collection = "practice_users")
 public class PracticeUser {
+    @Builder.Default
+    private int active = 1;
     @Id
     private String id;
     private String name;

@@ -182,7 +182,7 @@ public class AuthService {
                     return projectAccessRepository.findByRecruiterProjectIdAndUserEmail(recruiterProjectId, email)
                             .switchIfEmpty(Mono.error(ApiException.forbidden("You do not have access to this project")))
                             .flatMap(access -> {
-                                if (!access.isActive()) {
+                                if (access.getActive() != 1) {
                                     return Mono.error(ApiException.forbidden("Access has been revoked"));
                                 }
                                 if (access.getStartedAt() == null) {

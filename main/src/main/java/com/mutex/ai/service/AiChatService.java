@@ -124,7 +124,7 @@ public class AiChatService {
     private String buildSystemPrompt(ProjectSession project, String context) {
         return "You are an AI coding assistant for the Mutex platform. " +
                 "You are helping a developer work on the project: \"" + project.getName() + "\".\n\n" +
-                "The project uses: " + project.getDockerImage() + "\n\n" +
+                "The project uses Dockerfile: " + project.getDockerFilePath() + "\n\n" +
                 context + "\n\n" +
                 "Guidelines:\n" +
                 "- Provide concise, accurate code suggestions\n" +

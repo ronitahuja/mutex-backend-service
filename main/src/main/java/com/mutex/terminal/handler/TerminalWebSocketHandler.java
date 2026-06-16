@@ -3,6 +3,8 @@ package com.mutex.terminal.handler;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.model.Frame;
+import com.mutex.auth.repository.PracticeUserRepository;
+import com.mutex.auth.repository.RecruiterUserRepository;
 import com.mutex.project.repository.ProjectRepository;
 import com.mutex.project.repository.ProjectSessionRepository;
 import com.mutex.terminal.model.TerminalSession;
@@ -35,15 +37,17 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
     private final ProjectSessionRepository projectSessionRepository;
     private final TerminalSessionRepository terminalSessionRepository;
     private final ProjectRepository projectRepository;
+    private final PracticeUserRepository practiceUserRepository;
+    private final RecruiterUserRepository recruiterUserRepository;
 
     private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
     private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
     private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
 
-    public void broadcastToProject(String projectId, String message) {
-        List<String> sessions = projectSessions.getOrDefault(projectId, List.of());
-        for (String sessionId : sessions) {
-            Sinks.Many<String> sink = outputSinks.get(sessionId);
+    public void broadcastToProject(String sessionId, String message) {
+        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
+        for (String wsSessionId : sessions) {
+            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
             if (sink != null) {
                 sink.tryEmitNext(message);
             }
@@ -53,11 +57,11 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
     @Override
     public Mono<Void> handle(WebSocketSession session) {
         String wsSessionId = session.getId();
-        String projectId = extractProjectId(session.getHandshakeInfo().getUri());
+        String sessionId = extractSessionId(session.getHandshakeInfo().getUri());
 
-        log.info("WebSocket connection: session={} projectId={}", wsSessionId, projectId);
+        log.info("WebSocket connection: session={} sessionId={}", wsSessionId, sessionId);
 
-        projectSessions.computeIfAbsent(projectId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(wsSessionId);
+        projectSessions.computeIfAbsent(sessionId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(wsSessionId);
 
         Sinks.Many<String> outputSink = Sinks.many().multicast().onBackpressureBuffer();
         outputSinks.put(wsSessionId, outputSink);
@@ -72,29 +76,63 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         }
         inputStreams.put(wsSessionId, pout);
 
-        Mono<Void> setupMono = projectSessionRepository.findById(projectId)
+        Mono<Void> setupMono = projectSessionRepository.findById(sessionId)
                 .flatMap(projectSession -> {
-                    // Always fetch the s3Key from the template to get the latest upload
-                    String templateId = projectSession.getTemplateId();
-                    Mono<String> s3KeyMono = (templateId != null && !templateId.isEmpty())
-                            ? projectRepository.findById(templateId)
-                            .map(t -> t.getS3Key() != null ? t.getS3Key() : projectSession.getS3Key())
-                            .defaultIfEmpty(projectSession.getS3Key() != null ? projectSession.getS3Key() : "")
-                            : Mono.just(projectSession.getS3Key() != null ? projectSession.getS3Key() : "");
+                    // Always fetch the projectS3Key and dockerFilePath from the template to get the latest upload
+                    String projectConfigId = projectSession.getProjectId();
+                    Mono<org.springframework.data.util.Pair<String, String>> projectInfoMono = (projectConfigId != null && !projectConfigId.isEmpty())
+                            ? projectRepository.findById(projectConfigId)
+                            .map(t -> org.springframework.data.util.Pair.of(
+                                    t.getProjectS3Key() != null ? t.getProjectS3Key() : (projectSession.getProjectS3Key() != null ? projectSession.getProjectS3Key() : ""),
+                                    t.getDockerFilePath() != null ? t.getDockerFilePath() : (projectSession.getDockerFilePath() != null ? projectSession.getDockerFilePath() : "Dockerfile")
+                            ))
+                            .defaultIfEmpty(org.springframework.data.util.Pair.of(
+                                    projectSession.getProjectS3Key() != null ? projectSession.getProjectS3Key() : "",
+                                    projectSession.getDockerFilePath() != null ? projectSession.getDockerFilePath() : "Dockerfile"
+                            ))
+                            : Mono.just(org.springframework.data.util.Pair.of(
+                            projectSession.getProjectS3Key() != null ? projectSession.getProjectS3Key() : "",
+                            projectSession.getDockerFilePath() != null ? projectSession.getDockerFilePath() : "Dockerfile"
+                    ));
 
-                    return s3KeyMono.flatMap(resolvedS3Key -> {
-                        String dockerImage = projectSession.getDockerImage() != null ? projectSession.getDockerImage() : "node:20-alpine";
-                        log.info("Container setup: projectId={}, s3Key={}, image={}", projectId, resolvedS3Key, dockerImage);
-                        return terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(projectId, "RUNNING")
-                                .switchIfEmpty(
-                                        dockerTerminalService.createAndStartContainer(
-                                                projectId, "system", dockerImage, resolvedS3Key
+                    return projectInfoMono.flatMap(projectInfo -> {
+                        String resolvedS3Key = projectInfo.getFirst();
+                        String dockerFilePath = projectInfo.getSecond();
+
+                        String imageTag;
+                        if (projectConfigId != null && !projectConfigId.isEmpty()) {
+                            imageTag = "mutex-template-" + projectConfigId.toLowerCase();
+                        } else if (resolvedS3Key != null && !resolvedS3Key.isEmpty()) {
+                            imageTag = "mutex-session-" + sessionId.toLowerCase();
+                        } else {
+                            imageTag = "node:20-alpine";
+                        }
+
+                        log.info("Container setup: sessionId={}, projectS3Key={}, imageTag={}, dockerFilePath={}", sessionId, resolvedS3Key, imageTag, dockerFilePath);
+
+                        Mono<String> emailMono = Mono.just("system");
+                        if ("PRACTICE".equals(projectSession.getUserRole()) || "CANDIDATE".equals(projectSession.getUserRole())) {
+                            emailMono = practiceUserRepository.findById(projectSession.getUserId())
+                                    .map(u -> u.getEmail() != null ? u.getEmail() : "system")
+                                    .defaultIfEmpty("system");
+                        } else if ("RECRUITER".equals(projectSession.getUserRole())) {
+                            emailMono = recruiterUserRepository.findById(projectSession.getUserId())
+                                    .map(u -> u.getCompanyEmail() != null ? u.getCompanyEmail() : "system")
+                                    .defaultIfEmpty("system");
+                        }
+
+                        return emailMono.flatMap(userEmail ->
+                                terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
+                                        .switchIfEmpty(
+                                                dockerTerminalService.createAndStartContainer(
+                                                        sessionId, userEmail, imageTag, dockerFilePath, resolvedS3Key
+                                                )
                                         )
-                                );
+                        );
                     });
                 })
-                .doOnNext(ts -> {
-                    TerminalSession terminalSession = ts;
+                .doOnNext(tsObj -> {
+                    TerminalSession terminalSession = tsObj;
                     try {
                         ExecCreateCmdResponse execCreate = dockerTerminalService.dockerClient.execCreateCmd(terminalSession.getContainerId())
                                 .withAttachStdout(true)
@@ -161,7 +199,7 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                     }
                 })
                 .doOnError(e -> {
-                    log.error("Failed to setup container for project {}: {}", projectId, e.getMessage());
+                    log.error("Failed to setup container for project {}: {}", sessionId, e.getMessage());
                     outputSink.tryEmitNext("\r\n\033[31mError: " + e.getMessage() + "\033[0m\r\n");
                 })
                 .then();
@@ -200,11 +238,11 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
             } catch (IOException ignored) {
             }
 
-            List<String> sessions = projectSessions.get(projectId);
+            List<String> sessions = projectSessions.get(sessionId);
             if (sessions != null) {
                 sessions.remove(wsSessionId);
                 if (sessions.isEmpty()) {
-                    projectSessions.remove(projectId);
+                    projectSessions.remove(sessionId);
                 }
             }
 
@@ -217,7 +255,7 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                 .doFinally(s -> cleanup.subscribe());
     }
 
-    private String extractProjectId(URI uri) {
+    private String extractSessionId(URI uri) {
         String path = uri.getPath();
         String[] parts = path.split("/");
         return parts[parts.length - 1];

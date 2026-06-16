@@ -25,9 +25,7 @@ public class WebSocketConfig {
         map.put("/ws/terminal/{projectId}", terminalWebSocketHandler);
         map.put("/ws/screen/**", screenStreamWebSocketHandler);
 
-        SimpleUrlHandlerMapping mapping = new SimpleUrlHandlerMapping();
-        mapping.setUrlMap(map);
-        mapping.setOrder(-1);
+        SimpleUrlHandlerMapping mapping = new SimpleUrlHandlerMapping(map, -1);
 
         org.springframework.web.cors.CorsConfiguration corsConfig = new org.springframework.web.cors.CorsConfiguration();
         corsConfig.addAllowedOriginPattern("*");

@@ -104,15 +104,15 @@ public class RecruiterController {
                 .flatMap(key ->
                         projectService.getProjectById(projectId, false, authentication.getName())
                                 .flatMap(existing -> {
-                                    existing.setS3Key(key);
+                                    existing.setProjectS3Key(key);
                                     return projectService.saveProject(existing);
                                 })
                                 .flatMap(savedProject ->
-                                        projectSessionRepository.findByTemplateIdAndStatus(projectId, "ACTIVE")
+                                        projectSessionRepository.findByProjectIdAndStatus(projectId, "ACTIVE")
                                                 .flatMap(session -> {
-                                                    session.setS3Key(key);
+                                                    session.setProjectS3Key(key);
                                                     return projectSessionRepository.save(session)
-                                                            .then(terminalSessionRepository.findFirstByProjectIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+                                                            .then(terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
                                                             .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key))
                                                             .onErrorResume(e -> {
                                                                 log.warn("Failed to sync new zip to session {}: {}", session.getId(), e.getMessage());
@@ -294,9 +294,9 @@ public class RecruiterController {
     @GetMapping("/recordings/view-url")
     @Operation(summary = "Generate view URL for recording chunk")
     public Mono<ApiResponse<Map<String, String>>> generateViewUrl(
-            @RequestParam String s3Key,
+            @RequestParam String recordingS3Key,
             Authentication authentication) {
-        return screenRecordingService.generateViewUrl(s3Key)
+        return screenRecordingService.generateViewUrl(recordingS3Key)
                 .map(ApiResponse::success);
     }
 
@@ -318,12 +318,35 @@ public class RecruiterController {
             @RequestParam String chunkId,
             @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
             Authentication authentication) {
+        long size = file.headers().getContentLength();
         return localStorageService.saveRecordingChunk(projectId, userEmail, chunkId, file)
-                .map(s3Key -> ApiResponse.success("Chunk uploaded", Map.of("s3Key", s3Key)));
+                .flatMap(recordingS3Key -> screenRecordingService.saveChunkMetadata(projectId, userEmail, recordingS3Key, size > 0 ? size : 0)
+                        .thenReturn(ApiResponse.success("Chunk uploaded", Map.of("recordingS3Key", recordingS3Key))));
+    }
+
+    @GetMapping("/projects/{projectId}/video-recordings/candidates")
+    @Operation(summary = "Get list of candidates with completed recordings")
+    public Mono<ApiResponse<java.util.List<String>>> getCandidatesWithRecordings(
+            @PathVariable String projectId,
+            Authentication authentication) {
+        return screenRecordingService.getCandidatesWithCompletedRecordings(projectId, authentication.getName())
+                .collectList()
+                .map(ApiResponse::success);
+    }
+
+    @GetMapping("/projects/{projectId}/video-recordings/candidates/{userEmail}")
+    @Operation(summary = "Get completed recordings for a specific candidate")
+    public Mono<ApiResponse<java.util.List<ScreenRecording>>> getCandidateRecordings(
+            @PathVariable String projectId,
+            @PathVariable String userEmail,
+            Authentication authentication) {
+        return screenRecordingService.getCompletedRecordingsForCandidate(projectId, userEmail, authentication.getName())
+                .collectList()
+                .map(ApiResponse::success);
     }
 
     @GetMapping("/recordings/view")
-    @Operation(summary = "Stream a recording chunk by s3Key")
+    @Operation(summary = "Stream a recording chunk by recordingS3Key")
     public Mono<org.springframework.http.ResponseEntity<org.springframework.core.io.Resource>> viewRecording(
             @RequestParam String key) {
         java.io.File file = localStorageService.getRecordingFile(key);
