@@ -49,7 +49,7 @@ public class ProjectService {
                 .readme(request.readme())
                 .difficulty(request.difficulty() != null ? request.difficulty() : "MEDIUM")
                 .tags(request.tags() != null ? request.tags() : new ArrayList<>())
-                .languages(request.languages() != null ? request.languages() : List.of("JavaScript"))
+                .languages(request.languages() != null ? request.languages() : new ArrayList<>())
                 .category(request.category() != null ? request.category() : "fullstack")
                 .projectS3Key(request.projectS3Key())
                 .estimatedMinutes(request.estimatedMinutes())

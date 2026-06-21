@@ -1,6 +1,10 @@
 #!/bin/bash
 echo "Starting Mutex Backend (Spring Boot)..."
 
+# Start infrastructure containers
+echo "Starting infrastructure containers (Kafka, Zookeeper, Redis)..."
+docker start main-zookeeper-1 main-kafka-1 main-redis-1
+
 # Load environment variables from .env if it exists
 if [ -f .env ]; then
   echo "Loading environment variables from .env..."

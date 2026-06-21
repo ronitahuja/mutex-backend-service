@@ -198,15 +198,37 @@ public class AuthService {
                 });
     }
 
-    public Mono<Object> getCurrentUser(String userId, String role) {
+    public Mono<UserProfile> getCurrentUser(String userId, String role) {
+        if ("CANDIDATE".equals(role)) {
+            return Mono.just(new CandidateProfileResponse(userId, userId, role));
+        }
         if ("RECRUITER".equals(role)) {
             return recruiterUserRepository.findById(userId)
                     .switchIfEmpty(Mono.error(ApiException.notFound("User not found")))
-                    .cast(Object.class);
+                    .map(user -> new RecruiterProfileResponse(
+                            user.getId(),
+                            user.getCompanyEmail(),
+                            user.getName(),
+                            user.getCompanyName(),
+                            user.getCompanyWebsite(),
+                            user.getRole().name(),
+                            user.isEmailVerified()
+                    ));
         } else {
             return practiceUserRepository.findById(userId)
                     .switchIfEmpty(Mono.error(ApiException.notFound("User not found")))
-                    .cast(Object.class);
+                    .map(user -> new PracticeProfileResponse(
+                            user.getId(),
+                            user.getEmail(),
+                            user.getName(),
+                            user.getCollege(),
+                            user.getDob(),
+                            user.getPassoutYear(),
+                            user.getCurrentCompany(),
+                            user.getLinkedinProfile(),
+                            user.getRole().name(),
+                            user.isEmailVerified()
+                    ));
         }
     }
 }
