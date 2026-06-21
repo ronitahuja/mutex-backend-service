@@ -4,6 +4,7 @@ import com.mutex.common.dto.ApiResponse;
 import com.mutex.project.model.Project;
 import com.mutex.project.service.ProjectGeneratorService;
 import com.mutex.project.service.ProjectService;
+import com.mutex.ai.service.CodeIndexingService;
 import com.mutex.recruiter.dto.CreateRecruiterProjectRequest;
 import com.mutex.recruiter.dto.LLMSettingsRequest;
 import com.mutex.recruiter.dto.RecordingChunkRequest;
@@ -33,6 +34,7 @@ import java.util.Map;
 @Tag(name = "Recruiter Dashboard", description = "Endpoints for recruiters to manage coding challenges")
 public class RecruiterController {
 
+    private final com.mutex.ai.service.LlmModelFetchService llmModelFetchService;
     private final ProjectService projectService;
     private final ProjectGeneratorService projectGeneratorService;
     private final ScreenRecordingService screenRecordingService;
@@ -41,6 +43,13 @@ public class RecruiterController {
     private final com.mutex.terminal.handler.TerminalWebSocketHandler terminalWebSocketHandler;
     private final com.mutex.project.repository.ProjectSessionRepository projectSessionRepository;
     private final com.mutex.terminal.repository.TerminalSessionRepository terminalSessionRepository;
+
+    @PostMapping("/llm/models/fetch")
+    @Operation(summary = "Fetch available models from LLM provider")
+    public Mono<ApiResponse<List<com.mutex.recruiter.dto.LlmModelDto>>> fetchModels(@RequestBody com.mutex.recruiter.dto.FetchModelsRequest request) {
+        return llmModelFetchService.fetchModels(request.getProvider(), request.getApiKey(), request.getEndpoint())
+                .map(ApiResponse::success);
+    }
 
     @PostMapping("/projects/generate")
     @Operation(summary = "Generate a project using AI based on description")
@@ -52,8 +61,10 @@ public class RecruiterController {
         String difficulty = request.get("difficulty");
         String category = request.get("category");
         String language = request.get("language");
+        String apiKey = request.get("apiKey");
+        String model = request.get("model");
         // isPublic = false, ownerId = authentication.getName() for Recruiters
-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName())
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName(), apiKey, model)
                 .map(ApiResponse::success);
     }
 
@@ -100,9 +111,10 @@ public class RecruiterController {
             @PathVariable String projectId,
             @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
             Authentication authentication) {
-        return localStorageService.saveProjectZip(projectId, file)
-                .flatMap(key ->
-                        projectService.getProjectById(projectId, false, authentication.getName())
+        return projectService.getProjectById(projectId, false, authentication.getName())
+                .flatMap(project -> localStorageService.saveProjectZip(projectId, file)
+                        .flatMap(key ->
+                                projectService.getProjectById(projectId, false, authentication.getName())
                                 .flatMap(existing -> {
                                     existing.setProjectS3Key(key);
                                     return projectService.saveProject(existing);
@@ -122,7 +134,7 @@ public class RecruiterController {
                                                 .collectList()
                                 )
                                 .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
-                );
+                ));
     }
 
     @PutMapping("/projects/{projectId}/files")
@@ -371,3 +383,4 @@ public class RecruiterController {
                 .thenReturn(ApiResponse.successMessage("Project and all associated data deleted"));
     }
 }
+

@@ -3,6 +3,10 @@ package com.mutex.admin;
 import com.mutex.auth.model.RecruiterUser;
 import com.mutex.auth.model.UserRole;
 import com.mutex.auth.repository.RecruiterUserRepository;
+import com.mutex.auth.model.TenantUser;
+import com.mutex.auth.repository.TenantUserRepository;
+import com.mutex.auth.service.OtpService;
+import com.mutex.auth.service.JwtService;
 import com.mutex.common.dto.ApiResponse;
 import com.mutex.common.exception.ApiException;
 import com.mutex.config.LocalStorageService;
@@ -29,8 +33,11 @@ public class AdminController {
     private final ProjectService projectService;
     private final ProjectGeneratorService projectGeneratorService;
     private final RecruiterUserRepository recruiterUserRepository;
+    private final TenantUserRepository tenantUserRepository;
     private final PasswordEncoder passwordEncoder;
     private final LocalStorageService localStorageService;
+    private final OtpService otpService;
+    private final JwtService jwtService;
 
     // ─── PROJECTS (Formerly Templates) ────────────────────────────────────────────────
 
@@ -63,8 +70,9 @@ public class AdminController {
         String difficulty = request.get("difficulty");
         String category = request.get("category");
         String language = request.get("language");
+        String apiKey = request.get("apiKey");
         // isPublic = true, ownerId = null for Admins
-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null)
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null, apiKey)
                 .map(ApiResponse::success);
     }
 
@@ -222,6 +230,60 @@ public class AdminController {
                 })
                 .flatMap(recruiterUserRepository::save)
                 .thenReturn(ApiResponse.success("Recruiter removed", null));
+    }
+
+    // ─── TENANT ADMIN ENDPOINTS ───────────────────────────────────────────────────
+
+    @GetMapping("/tenant-admins")
+    public Flux<TenantUser> listTenantAdmins() {
+        return tenantUserRepository.findAll()
+                .map(t -> {
+                    t.setPasswordHash(null);
+                    return t;
+                });
+    }
+
+    @PostMapping(value = "/tenant-admins", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
+    @ResponseStatus(HttpStatus.CREATED)
+    public Mono<ApiResponse<TenantUser>> createTenantAdmin(
+            @RequestPart("email") org.springframework.http.codec.multipart.FormFieldPart emailPart,
+            @RequestPart("phone") org.springframework.http.codec.multipart.FormFieldPart phonePart,
+            @RequestPart("companyName") org.springframework.http.codec.multipart.FormFieldPart companyNamePart,
+            @RequestPart("file") org.springframework.http.codec.multipart.FilePart filePart) {
+        
+        String email = emailPart.value();
+        String phone = phonePart.value();
+        String companyName = companyNamePart.value();
+
+        return tenantUserRepository.existsByEmail(email)
+                .flatMap(exists -> {
+                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
+                    String tenantId = UUID.randomUUID().toString();
+                    String originalFilename = filePart.filename();
+                    String extension = originalFilename.contains(".") ? originalFilename.substring(originalFilename.lastIndexOf(".")) : "";
+                    
+                    return localStorageService.saveLogo(tenantId, filePart, extension)
+                            .flatMap(logoKey -> {
+                                String resetToken = jwtService.generateToken(tenantId, email, "ONBOARDING");
+                                TenantUser user = TenantUser.builder()
+                                        .id(tenantId)
+                                        .email(email)
+                                        .phone(phone)
+                                        .companyName(companyName)
+                                        .companyLogoKey(logoKey)
+                                        .role(UserRole.TENANT_ADMIN)
+                                        .emailVerified(false)
+                                        .createdAt(LocalDateTime.now())
+                                        .updatedAt(LocalDateTime.now())
+                                        .build();
+                                return tenantUserRepository.save(user)
+                                        .flatMap(saved -> otpService.sendTenantOnboardingEmail(email, resetToken).thenReturn(saved));
+                            });
+                })
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Tenant Admin created successfully", saved);
+                });
     }
 
     public record CreateRecruiterRequest(

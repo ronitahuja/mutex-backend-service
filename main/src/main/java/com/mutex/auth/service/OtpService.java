@@ -26,6 +26,9 @@ public class OtpService {
     @Value("${otp.length:6}")
     private int otpLength;
 
+    @Value("${app.base-url:http://localhost:5173}")
+    private String baseUrl;
+
     private String generateOtp() {
         int bound = (int) Math.pow(10, otpLength);
         return String.format("%0" + otpLength + "d", random.nextInt(bound));
@@ -61,10 +64,23 @@ public class OtpService {
             String text = "Hello!\n\n" +
                     "You have been invited to complete a coding challenge: " + projectName + ".\n\n" +
                     "Please click the link below to start:\n" +
-                    "http://localhost:5173/interview/" + projectId + "\n\n" +
+                    baseUrl + "/interview/" + projectId + "\n\n" +
                     "Good luck!\n\n" +
                     "- Mutex Team";
 
+            emailUtil.sendEmail(email, subject, text);
+        }).subscribeOn(Schedulers.boundedElastic()).then();
+    }
+
+    public Mono<Void> sendTenantOnboardingEmail(String email, String resetToken) {
+        return Mono.fromRunnable(() -> {
+            String subject = "Welcome to Mutex - Set your password";
+            String text = "Hello!\n\n" +
+                    "You have been added as a Tenant Admin on Mutex.\n\n" +
+                    "Please click the link below to set your password and get onboarded:\n" +
+                    baseUrl + "/tenant-admin/onboard?token=" + resetToken + "\n\n" +
+                    "Welcome aboard!\n\n" +
+                    "- Mutex Team";
             emailUtil.sendEmail(email, subject, text);
         }).subscribeOn(Schedulers.boundedElastic()).then();
     }

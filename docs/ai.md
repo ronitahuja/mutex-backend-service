@@ -292,3 +292,47 @@ public class CodeIndexingService {
 ### DTOs
 *   **`ChatRequest.java`**: Contains `message`, `currentFilePath`, `model`.
 *   **`ChatResponse.java`**: Not heavily used due to SSE streaming, but available as a fallback.
+
+## Dynamic LLM Configuration
+*   **Feature**: Recruiters can define custom LLM options (Provider, Model, API Key, System Prompt, Tools, Skill Zip) for their projects.
+*   **LlmOption**: A new nested document LlmOption in the Project model stores these configs.
+*   **Factory Pattern**: LlmApiFactory dynamically creates instances of OpenAiApi, GeminiApi, or ClaudeApi based on the candidate's chosen LlmOptionId.
+*   **Candidate Access**: The LlmOptionPublic projection ensures candidates only see safe parameters (id, provider, model) and not the API key or system prompts.
+# #   5 .   M o d e l   C o n t e x t   P r o t o c o l   ( M C P )   a n d   S k i l l s 
+ 
+ # # #   M c p C l i e n t . j a v a 
+ E x e c u t e s   e x t e r n a l   M C P   t o o l s   o v e r   s t d i o . 
+ *       * * I n i t i a l i z a t i o n * * :   U s e s   P r o c e s s B u i l d e r   t o   s t a r t   a   s u b p r o c e s s   ( e . g .   
+ p x   . . . )   p r o v i d e d   b y   t h e   r e c r u i t e r ' s   m c p C o n f i g .   C o m m u n i c a t e s   u s i n g   s t a n d a r d   i n p u t / o u t p u t   o v e r   J S O N - R P C . 
+ *       * * M e s s a g e   L o o p * * :   A   d e d i c a t e d   t h r e a d   r e a d s   s t d o u t   a n d   p a r s e s   i n c o m i n g   j s o n r p c   m e s s a g e s   ( r e s p o n s e s   o r   n o t i f i c a t i o n s ) . 
+ *       * * l i s t T o o l s ( ) * * :   S e n d s   a   	 o o l s / l i s t   R P C   c a l l   t o   r e t r i e v e   a v a i l a b l e   t o o l s   f r o m   t h e   e x t e r n a l   s e r v e r . 
+ *       * * c a l l T o o l ( n a m e ,   a r g s ) * * :   S e n d s   a   	 o o l s / c a l l   R P C   c a l l   a n d   r e t u r n s   t h e   t o o l   e x e c u t i o n   r e s u l t . 
+ 
+ # # #   M c p T o o l M a p p e r . j a v a 
+ C o n v e r t s   M C P   T o o l   s c h e m a s   i n t o   p r o v i d e r - s p e c i f i c   s c h e m a s . 
+ *       	 o O p e n A i T o o l s ( ) :   M a p s   M C P   p a r a m e t e r s   t o   O p e n A I ' s   f u n c t i o n   c a l l i n g   { " t y p e " :   " f u n c t i o n " ,   " f u n c t i o n " :   { " n a m e " :   . . . ,   " p a r a m e t e r s " :   . . . } } . 
+ *       	 o G e m i n i T o o l s ( )   /   	 o C l a u d e T o o l s ( ) :   A d a p t   t h e   J S O N   S c h e m a   f o r m a t   t o   m a t c h   G o o g l e   a n d   A n t h r o p i c   A P I   r e q u i r e m e n t s . 
+ 
+ # # #   L l m A p i F a c t o r y . j a v a 
+ D y n a m i c a l l y   i n s t a n t i a t e s   t h e   c o r r e c t   L l m A p i   i n t e r f a c e   i m p l e m e n t a t i o n   b a s e d   o n   t h e   L l m O p t i o n   c h o s e n   b y   t h e   u s e r . 
+ *       c r e a t e C l i e n t ( ) :   L o o k s   a t   p r o v i d e r   ( O P E N A I ,   G E M I N I ,   C L A U D E )   a n d   i n j e c t s   t h e   d y n a m i c    a s e U r l   a n d    p i K e y . 
+ *       R e t u r n s   i m p l e m e n t a t i o n s   o f   O p e n A i A p i ,   G e m i n i A p i ,   o r   C l a u d e A p i   w h i c h   a l l   r e t u r n   a   r e a c t i v e   F l u x < L l m M e s s a g e C h u n k > . 
+ 
+ # # #   S k i l l s   P r o c e s s i n g   ( A i C h a t S e r v i c e . j a v a ) 
+ *        e t c h A n d P a r s e S k i l l Z i p ( ) :   D o w n l o a d s   a   . z i p   f i l e   f r o m   L o c a l S t o r a g e S e r v i c e   s p e c i f i e d   b y   t h e   r e c r u i t e r .   U n z i p s   i t   i n   m e m o r y   a n d   r e a d s   a l l   . m d ,   . t x t ,   a n d   . m d c   f i l e s . 
+ *       I n j e c t s   t h e s e   e x t r a c t e d   r u l e   s e t s   i n t o   t h e   s y s t e m P r o m p t . 
+ 
+ # # #   A g e n t i c   L o o p   ( A i C h a t S e r v i c e . j a v a ) 
+ *        u n A g e n t i c L o o p ( ) :   A   r e c u r s i v e   l o o p   h a n d l i n g   t o o l   c a l l s . 
+ *       1 .   S u b m i t s   m e s s a g e s   t o   l l m A p i . s t r e a m C h a t ( ) . 
+ *       2 .   C o l l e c t s   t h e   s t r e a m e d   c h u n k s .   I f   i t   d e t e c t s   i s T o o l C a l l ( )   = =   t r u e ,   i t   c r e a t e s   a n    s s i s t a n t   t o o l - c a l l   m e s s a g e . 
+ *       3 .   D i s p a t c h e s   t h e   t o o l   e x e c u t i o n   t o   m c p C l i e n t . c a l l T o o l ( ) . 
+ *       4 .   A p p e n d s   t h e   t o o l   r e s u l t   a s   a   	 o o l   m e s s a g e   a n d   r e c u r s i v e l y   c a l l s    u n A g e n t i c L o o p ( ) . 
+ *       5 .   R e t u r n s   t h e   f i n a l   g e n e r a t e d   t e x t   b a c k   t o   t h e   f r o n t e n d .  
+ 
+ # # #   S e c u r i t y   a n d   S c a l a b i l i t y   G u a r d r a i l s 
+ *       * * C o m m a n d   W h i t e l i s t i n g * * :   T h e   i n i t i a l i z e M c p C l i e n t   m e t h o d   e n f o r c e s   a   s t r i c t   A L L O W E D _ M C P _ C O M M A N D S   l i s t   ( e . g . ,   
+ o d e ,   
+ p x ,   p y t h o n )   t o   p r e v e n t   a r b i t r a r y   O S   c o m m a n d   e x e c u t i o n   ( R C E )   v i a   m a l i c i o u s   m c p C o n f i g   t r a n s p o r t   s e t u p s . 
+ *       * * T o o l   E x e c u t i o n   D e p t h   L i m i t * * :   T h e    u n A g e n t i c L o o p   m a i n t a i n s   a   s t r i c t   d e p t h   c o u n t e r   t h a t   t e r m i n a t e s   t h e   r e c u r s i v e   c h a i n   a t   a   d e p t h   o f   5   i t e r a t i o n s .   T h i s   p r o t e c t s   t h e   b a c k e n d   f r o m   i n f i n i t e   r e c u r s i v e   l o o p s   a n d   m e m o r y   e x h a u s t i o n   ( S t a c k O v e r f l o w / O O M )   i n   c a s e   t h e   L L M   e n t e r s   a n   u n r e c o v e r a b l e   t o o l - e r r o r   l o o p .  
+ 

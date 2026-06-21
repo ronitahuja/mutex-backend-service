@@ -23,4 +23,7 @@ public interface RecruiterUserRepository extends ReactiveMongoRepository<Recruit
 
     @Query("{ 'active': 1 }")
     Flux<RecruiterUser> findAll();
+
+    @Query("{ 'tenantId': ?0, 'active': 1 }")
+    Flux<RecruiterUser> findByTenantId(String tenantId);
 }

@@ -31,13 +31,11 @@ public class AuthController {
                 .map(resp -> ApiResponse.success("Registration successful", resp));
     }
 
-    @PostMapping("/signup/recruiter")
-    @ResponseStatus(HttpStatus.CREATED)
-    @Operation(summary = "Register a new recruiter user")
-    public Mono<ApiResponse<AuthResponse>> signupRecruiter(@Valid @RequestBody SignupRecruiterRequest request) {
-        log.info("Recruiter signup: {}", request.companyEmail());
-        return authService.signupRecruiter(request)
-                .map(resp -> ApiResponse.success("Registration successful", resp));
+    @PostMapping("/login/tenant-admin")
+    @Operation(summary = "Login as tenant admin")
+    public Mono<ApiResponse<LoginResponse>> loginTenantAdmin(@Valid @RequestBody LoginRequest request) {
+        return authService.loginTenantAdmin(request)
+                .map(resp -> ApiResponse.success("Login successful", resp));
     }
 
     @PostMapping("/login/practice")

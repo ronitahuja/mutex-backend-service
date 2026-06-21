@@ -27,6 +27,9 @@ public class Project {
     private boolean isPublic = true; // true for Admin templates, false for Recruiter projects
     private String ownerId; // null for Admin, recruiterId for Recruiters
 
+    @Builder.Default
+    private String indexingStatus = "NONE";
+
     // Core details
     private String name;
     private String description;
@@ -42,6 +45,9 @@ public class Project {
     @Builder.Default
     private String dockerFilePath = "Dockerfile"; // Path to Dockerfile within the zip
     private int estimatedMinutes;
+    
+    // LLM Configurations
+    private List<LlmOption> llmOptions;
 
     // Metadata
     @Builder.Default

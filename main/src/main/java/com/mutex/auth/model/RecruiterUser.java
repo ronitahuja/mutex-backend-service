@@ -26,6 +26,7 @@ public class RecruiterUser {
     private String passwordHash;
     private String companyName;
     private String companyWebsite;
+    private String tenantId;
     @Builder.Default
     private UserRole role = UserRole.RECRUITER;
     @Builder.Default

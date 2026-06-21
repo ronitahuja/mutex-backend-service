@@ -210,6 +210,32 @@ public class AdminController {
 ```
 *   `deleteRecruiter()`: **Soft Delete Mechanism**. It sets `active = 0`. It also alters the `companyEmail` by appending `_deleted_TIMESTAMP`. This frees up the original email in MongoDB's unique index, allowing the recruiter to sign up again later if needed.
 
+```java
+    @GetMapping("/tenant-admins")
+    public Flux<TenantUser> listTenantAdmins() {
+        return tenantUserRepository.findAll()
+                .map(t -> {
+                    t.setPasswordHash(null);
+                    return t;
+                });
+    }
+```
+*   `listTenantAdmins()`: Fetches all tenant administrators. Strips the `passwordHash` before sending to the frontend.
+
+```java
+    @PostMapping(value = "/tenant-admins", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @ResponseStatus(HttpStatus.CREATED)
+    public Mono<ApiResponse<TenantUser>> createTenantAdmin(
+            @RequestPart("name") String name,
+            @RequestPart("email") String email,
+            @RequestPart("phone") String phone,
+            @RequestPart("companyName") String companyName,
+            @RequestPart(value = "logo", required = false) FilePart logo) {
+        // ... uploads logo, builds TenantUser, sends onboarding email ...
+    }
+```
+*   `createTenantAdmin()`: Accepts `multipart/form-data` to handle file uploads. Uploads the company logo to local storage, saves the `TenantUser` entity, and dispatches an onboarding email with a reset token via `otpService`.
+
 ---
 
 ## 2. `RecruiterController.java`
@@ -338,7 +364,7 @@ public class RecruiterController {
                         .thenReturn(ApiResponse.success("Chunk uploaded", Map.of("recordingS3Key", recordingS3Key))));
     }
 ```
-*   `uploadRecordingChunk()`: Receives a 5-second video blob, saves it to storage, and appends the metadata to the `ScreenRecording` tracking document in MongoDB.
+*   `uploadRecordingChunk()`: Receives a 5-second video blob, saves it to storage, and appends the metadata to the `ScreenRecording` tracking document in MongoDB. Note that ownership validation (`getProjectById` requiring Recruiter access) was removed so candidates can upload their chunks directly.
 
 ```java
     @GetMapping("/recordings/view")
@@ -439,3 +465,66 @@ public class ScreenRecordingService {
     }
 ```
 *   `getCandidatesWithCompletedRecordings()`: Returns a deduplicated stream of candidate emails who have finished their exams for a specific project.
+
+---
+
+## 4. `TenantAdminController.java`
+
+Handles operations for Tenant Admins managing their own recruiters.
+
+```java
+@RestController
+@RequestMapping("/api/tenant-admin")
+@RequiredArgsConstructor
+@Slf4j
+public class TenantAdminController {
+    // ... Dependencies ...
+```
+
+```java
+    @GetMapping("/me")
+    @SecurityRequirement(name = "Bearer Authentication")
+    public Mono<ApiResponse<TenantUser>> getProfile(Authentication authentication) {
+        return tenantUserRepository.findById(authentication.getName())
+                // ... strips passwordHash and returns ...
+    }
+```
+*   `getProfile()`: Retrieves the authenticated Tenant Admin's profile.
+
+```java
+    @GetMapping("/recruiters")
+    @SecurityRequirement(name = "Bearer Authentication")
+    public Flux<RecruiterUser> listRecruiters(Authentication authentication) {
+        return recruiterUserRepository.findByTenantId(authentication.getName())
+                // ... strips passwordHash and returns ...
+    }
+```
+*   `listRecruiters()`: Lists all recruiters belonging to the current Tenant Admin based on `tenantId`.
+
+```java
+    @PostMapping("/recruiters")
+    @ResponseStatus(HttpStatus.CREATED)
+    @SecurityRequirement(name = "Bearer Authentication")
+    public Mono<ApiResponse<RecruiterUser>> addRecruiter(...) {
+        // ... builds recruiter, saves, and returns ...
+    }
+```
+*   `addRecruiter()`: Adds a new recruiter under the current Tenant Admin's umbrella.
+
+```java
+    @DeleteMapping("/recruiters/{id}")
+    @SecurityRequirement(name = "Bearer Authentication")
+    public Mono<ApiResponse<Void>> removeRecruiter(...) {
+        // ... validates ownership via tenantId, then soft deletes ...
+    }
+```
+*   `removeRecruiter()`: Logically removes a recruiter, verifying that the recruiter actually belongs to the requesting Tenant Admin.
+
+```java
+    @PostMapping("/public/onboard")
+    public Mono<ApiResponse<String>> onboardTenantAdmin(@RequestBody OnboardTenantAdminRequest request) {
+        // ... validates token, updates password, sets active=1 ...
+    }
+```
+*   `onboardTenantAdmin()`: A public endpoint that processes the password reset/onboarding logic using the token sent to the Tenant Admin's email.
+

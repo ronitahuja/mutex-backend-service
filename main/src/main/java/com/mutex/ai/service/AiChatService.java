@@ -7,12 +7,16 @@ import com.mutex.ai.model.CodeChunk;
 import com.mutex.ai.repository.ChatSessionRepository;
 import com.mutex.common.exception.ApiException;
 import com.mutex.project.model.ProjectSession;
+import com.mutex.project.model.LlmOption;
 import com.mutex.project.repository.ProjectSessionRepository;
+import com.mutex.ai.service.llm.LlmApi;
+import com.mutex.ai.service.llm.LlmApiFactory;
+import com.mutex.ai.service.llm.LlmMessageChunk;
+import com.mutex.ai.service.mcp.McpClient;
+import com.mutex.ai.service.mcp.McpToolMapper;
+import com.mutex.config.LocalStorageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
@@ -30,47 +34,208 @@ import java.util.Map;
 public class AiChatService {
     private static final int MAX_HISTORY = 10;
     private static final int MAX_SMALL_PROJECT_BYTES = 50 * 1024;
+
     private final ChatSessionRepository chatSessionRepository;
     private final ProjectSessionRepository projectSessionRepository;
     private final CodeIndexingService codeIndexingService;
-    @Value("${ai.openai.api-key:}")
-    private String openAiApiKey;
-    @Value("${ai.openai.base-url:https://api.openai.com/v1}")
-    private String openAiBaseUrl;
-    @Value("${ai.openai.default-model:gpt-4o}")
-    private String defaultModel;
+    private final LlmApiFactory llmApiFactory;
+    private final WebClient.Builder webClientBuilder;
+    private final LocalStorageService localStorageService;
 
     public Flux<String> sendMessage(String projectId, String userId, ChatRequest request) {
         return projectSessionRepository.findById(projectId)
-                .switchIfEmpty(Mono.error(ApiException.notFound("Project not found")))
+                .switchIfEmpty(Mono.error(new ApiException("Project not found", org.springframework.http.HttpStatus.NOT_FOUND)))
                 .flatMapMany(project -> {
-                    long totalBytes = 0; // TODO: Fetch from S3/Docker
-
-                    Mono<String> contextMono;
-                    if (totalBytes <= MAX_SMALL_PROJECT_BYTES) {
-                        contextMono = Mono.just(buildSmallProjectContext(project, request.currentFilePath()));
-                    } else {
-                        contextMono = codeIndexingService.findRelevantChunks(projectId, request.message())
-                                .map(chunks -> buildLargeProjectContext(project, request.currentFilePath(), chunks));
-                    }
+                    Mono<String> contextMono = Mono.just(buildSmallProjectContext(project, request.currentFilePath()));
 
                     return contextMono.flatMapMany(context ->
                             getOrCreateSession(projectId, userId)
                                     .flatMapMany(session -> {
-                                        String systemPrompt = buildSystemPrompt(project, context);
-                                        List<Map<String, String>> messages = buildMessages(session, systemPrompt, request.message());
-                                        String model = request.model() != null ? request.model() : defaultModel;
+                                        String defaultSysPrompt = buildSystemPrompt(project, context);
+                                        
+                                        LlmOption selectedOption = null;
+                                        if (project.getLlmOptions() != null && request.llmOptionId() != null) {
+                                            selectedOption = project.getLlmOptions().stream()
+                                                    .filter(opt -> request.llmOptionId().equals(opt.getId()))
+                                                    .findFirst().orElse(null);
+                                        }
 
-                                        return streamCompletion(messages, model)
-                                                .doOnComplete(() -> saveMessage(session, request.message(), "user").subscribe())
-                                                .collectList()
-                                                .flatMapMany(chunks -> {
-                                                    String fullResponse = String.join("", chunks);
-                                                    return saveAssistantMessage(session, fullResponse)
-                                                            .thenMany(Flux.fromIterable(chunks));
+                                        LlmOption finalSelectedOption = selectedOption;
+                                        String skillS3Key = finalSelectedOption != null ? finalSelectedOption.getSkillS3Key() : null;
+
+                                        return fetchAndParseSkillZip(skillS3Key).flatMapMany(skillRules -> {
+                                            if (finalSelectedOption == null || finalSelectedOption.getProvider() == null || finalSelectedOption.getApiKey() == null || finalSelectedOption.getApiKey().isEmpty()) {
+                                                return Flux.error(new ApiException("AI Model is not configured for this project.", org.springframework.http.HttpStatus.BAD_REQUEST));
+                                            }
+
+                                            String finalSysPrompt = defaultSysPrompt;
+                                            if (finalSelectedOption.getSystemPrompt() != null && !finalSelectedOption.getSystemPrompt().isEmpty()) {
+                                                finalSysPrompt = finalSelectedOption.getSystemPrompt() + "\n\nContext:\n" + context;
+                                            }
+
+                                            String model = finalSelectedOption.getModel();
+                                            if (model == null || model.isEmpty()) {
+                                                return Flux.error(new ApiException("AI Model name is missing from configuration.", org.springframework.http.HttpStatus.BAD_REQUEST));
+                                            }
+
+                                            Double temperature = finalSelectedOption.getTemperature();
+
+                                            if (skillRules != null && !skillRules.isEmpty()) {
+                                                finalSysPrompt += "\n\nAdditional Rules and Skills:\n" + skillRules;
+                                            }
+
+                                            String finalModel = model;
+                                            Double finalTemp = temperature;
+                                            String sysPromptToUse = finalSysPrompt;
+
+                                            List<Map<String, Object>> messages = buildMessages(session, sysPromptToUse, request.message());
+                                            
+                                            // The client might override the model if allowed, but here we strictly use the configured one
+                                            String actualModel = finalModel;
+
+                                            LlmApi llmApi = llmApiFactory.createClient(finalSelectedOption, webClientBuilder);
+
+                                            return initializeMcpClient(finalSelectedOption)
+                                                .flatMapMany(mcpContainer -> {
+                                                    McpClient mcpClient = mcpContainer.mcpClient;
+                                                    List<Map<String, Object>> rawTools = mcpContainer.tools;
+                                                    return runAgenticLoop(llmApi, mcpClient, messages, sysPromptToUse, actualModel, finalTemp, rawTools, session, request.message(), 0)
+                                                        .doFinally(signalType -> {
+                                                            if (mcpClient != null) {
+                                                                mcpClient.close();
+                                                            }
+                                                        });
                                                 });
+                                        });
                                     })
                     );
+                });
+    }
+
+    private static class McpContainer {
+        public final McpClient mcpClient;
+        public final List<Map<String, Object>> tools;
+        public McpContainer(McpClient mcpClient, List<Map<String, Object>> tools) {
+            this.mcpClient = mcpClient;
+            this.tools = tools;
+        }
+    }
+
+    private static final List<String> ALLOWED_MCP_COMMANDS = List.of("node", "npx", "python", "python3");
+
+    private Mono<McpContainer> initializeMcpClient(LlmOption option) {
+        if (option == null || option.getMcpConfig() == null || option.getMcpConfig().isEmpty()) {
+            return Mono.just(new McpContainer(null, new ArrayList<>()));
+        }
+        
+        try {
+            Map<String, Object> config = new com.fasterxml.jackson.databind.ObjectMapper().readValue(option.getMcpConfig(), Map.class);
+            if ("stdio".equals(config.get("transport"))) {
+                String command = (String) config.get("command");
+                if (command == null || !ALLOWED_MCP_COMMANDS.contains(command.toLowerCase())) {
+                    throw new SecurityException("Unapproved MCP command: " + command);
+                }
+                List<String> args = (List<String>) config.get("args");
+                Map<String, String> env = (Map<String, String>) config.get("env");
+                
+                McpClient client = new McpClient(new com.fasterxml.jackson.databind.ObjectMapper(), command, args, env);
+                return client.initialize()
+                        .then(client.listTools())
+                        .map(tools -> new McpContainer(client, tools))
+                        .onErrorResume(e -> {
+                            log.error("Failed to initialize MCP client", e);
+                            client.close();
+                            return Mono.just(new McpContainer(null, new ArrayList<>()));
+                        });
+            }
+            return Mono.just(new McpContainer(null, new ArrayList<>()));
+        } catch (Exception e) {
+            log.error("Failed to parse MCP config", e);
+            return Mono.just(new McpContainer(null, new ArrayList<>()));
+        }
+    }
+
+    private Flux<String> runAgenticLoop(LlmApi llmApi, McpClient mcpClient,
+                                        List<Map<String, Object>> messages, String systemPrompt,
+                                        String model, Double temperature, List<Map<String, Object>> mcpToolsRaw,
+                                        ChatSession session, String originalUserMessage, int depth) {
+        
+        if (depth > 5) {
+            return saveMessage(session, originalUserMessage, "user")
+                    .then(saveAssistantMessage(session, "\n\n*Max tool execution limit reached.*"))
+                    .thenMany(Flux.just("\n\n*Max tool execution limit reached.*"));
+        }
+
+        List<Map<String, Object>> tools = new ArrayList<>();
+        if (mcpToolsRaw != null && !mcpToolsRaw.isEmpty()) {
+            if (llmApi instanceof com.mutex.ai.service.llm.OpenAiApi) {
+                tools = McpToolMapper.toOpenAiTools(mcpToolsRaw);
+            } else if (llmApi instanceof com.mutex.ai.service.llm.ClaudeApi) {
+                tools = McpToolMapper.toClaudeTools(mcpToolsRaw);
+            } else if (llmApi instanceof com.mutex.ai.service.llm.GeminiApi) {
+                tools = McpToolMapper.toGeminiTools(mcpToolsRaw);
+            }
+        }
+
+        return llmApi.streamChat(messages, systemPrompt, model, temperature, tools)
+                .collectList()
+                .flatMapMany(chunks -> {
+                    StringBuilder fullResponse = new StringBuilder();
+                    LlmMessageChunk toolCall = null;
+                    
+                    for (LlmMessageChunk chunk : chunks) {
+                        if (chunk.getContent() != null) {
+                            fullResponse.append(chunk.getContent());
+                        }
+                        if (chunk.isToolCall()) {
+                            toolCall = chunk;
+                        }
+                    }
+                    
+                    if (toolCall != null) {
+                        Map<String, Object> toolCallMsg = new HashMap<>();
+                        toolCallMsg.put("id", toolCall.getToolCallId());
+                        toolCallMsg.put("type", "function");
+                        toolCallMsg.put("function", Map.of("name", toolCall.getToolCallName(), "arguments", toolCall.getToolCallArgs()));
+                        
+                        Map<String, Object> assistantMsg = new HashMap<>();
+                        assistantMsg.put("role", "assistant");
+                        if (fullResponse.length() > 0) {
+                            assistantMsg.put("content", fullResponse.toString());
+                        }
+                        assistantMsg.put("tool_calls", List.of(toolCallMsg));
+                        
+                        messages.add(assistantMsg);
+                        
+                        Map<String, Object> args = new HashMap<>();
+                        try {
+                            if (toolCall.getToolCallArgs() != null && !toolCall.getToolCallArgs().isEmpty()) {
+                                args = new com.fasterxml.jackson.databind.ObjectMapper().readValue(toolCall.getToolCallArgs(), Map.class);
+                            }
+                        } catch (Exception e) {
+                            log.error("Failed to parse tool arguments", e);
+                        }
+                        
+                        final LlmMessageChunk finalToolCall = toolCall;
+                        
+                        return mcpClient.callTool(finalToolCall.getToolCallName(), args)
+                                .flatMapMany(toolResult -> {
+                                    try {
+                                        messages.add(Map.of("role", "tool", "tool_call_id", finalToolCall.getToolCallId(), "name", finalToolCall.getToolCallName(), "content", new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(toolResult)));
+                                    } catch (Exception e) {
+                                        messages.add(Map.of("role", "tool", "tool_call_id", finalToolCall.getToolCallId(), "name", finalToolCall.getToolCallName(), "content", "{}"));
+                                    }
+                                    return runAgenticLoop(llmApi, mcpClient, messages, systemPrompt, model, temperature, mcpToolsRaw, session, originalUserMessage, depth + 1);
+                                })
+                                .onErrorResume(e -> {
+                                    messages.add(Map.of("role", "tool", "tool_call_id", finalToolCall.getToolCallId(), "name", finalToolCall.getToolCallName(), "content", "{\"error\": \"" + e.getMessage() + "\"}"));
+                                    return runAgenticLoop(llmApi, mcpClient, messages, systemPrompt, model, temperature, mcpToolsRaw, session, originalUserMessage, depth + 1);
+                                });
+                    } else {
+                        return saveMessage(session, originalUserMessage, "user")
+                                .then(saveAssistantMessage(session, fullResponse.toString()))
+                                .thenMany(Flux.fromIterable(chunks).mapNotNull(LlmMessageChunk::getContent));
+                    }
                 });
     }
 
@@ -154,15 +319,15 @@ public class AiChatService {
             sb.append("\nRelevant code context:\n");
             relevantChunks.forEach(chunk -> {
                 sb.append("\n--- ").append(chunk.getFilePath())
-                        .append(" (chunk ").append(chunk.getChunkIndex()).append(") ---\n```\n");
-                sb.append(chunk.getContent()).append("\n```\n");
+                        .append(" (chunk ").append(chunk.getChunkIndex()).append(") ---\n`\n");
+                sb.append(chunk.getContent()).append("\n`\n");
             });
         }
         return sb.toString();
     }
 
-    private List<Map<String, String>> buildMessages(ChatSession session, String systemPrompt, String userMessage) {
-        List<Map<String, String>> messages = new ArrayList<>();
+    private List<Map<String, Object>> buildMessages(ChatSession session, String systemPrompt, String userMessage) {
+        List<Map<String, Object>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", systemPrompt));
 
         List<ChatMessage> history = session.getMessages();
@@ -175,50 +340,28 @@ public class AiChatService {
         return messages;
     }
 
-    @SuppressWarnings("unchecked")
-    private Flux<String> streamCompletion(List<Map<String, String>> messages, String model) {
-        if (openAiApiKey == null || openAiApiKey.isEmpty()) {
-            return Flux.just("AI service not configured. Please set up your OpenAI API key.");
+    private Mono<String> fetchAndParseSkillZip(String skillS3Key) {
+        if (skillS3Key == null || skillS3Key.isEmpty()) {
+            return Mono.just("");
         }
-
-        WebClient client = WebClient.builder()
-                .baseUrl(openAiBaseUrl)
-                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + openAiApiKey)
-                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
-                .build();
-
-        Map<String, Object> requestBody = new HashMap<>();
-        requestBody.put("model", model);
-        requestBody.put("messages", messages);
-        requestBody.put("stream", true);
-        requestBody.put("max_tokens", 2048);
-
-        return client.post()
-                .uri("/chat/completions")
-                .bodyValue(requestBody)
-                .retrieve()
-                .bodyToFlux(String.class)
-                .filter(line -> line.startsWith("data: ") && !line.equals("data: [DONE]"))
-                .map(line -> {
-                    try {
-                        String json = line.substring(6);
-                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
-                        List<Map<String, Object>> choices = (List<Map<String, Object>>) response.get("choices");
-                        if (choices != null && !choices.isEmpty()) {
-                            Map<String, Object> delta = (Map<String, Object>) choices.get(0).get("delta");
-                            if (delta != null && delta.containsKey("content")) {
-                                return (String) delta.get("content");
-                            }
-                        }
-                        return "";
-                    } catch (Exception e) {
-                        return "";
+        return Mono.fromCallable(() -> {
+            StringBuilder rules = new StringBuilder();
+            try (java.io.InputStream s3Stream = localStorageService.getFileStream(skillS3Key);
+                 java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(s3Stream)) {
+                
+                java.util.zip.ZipEntry zipEntry;
+                while ((zipEntry = zis.getNextEntry()) != null) {
+                    if (!zipEntry.isDirectory() && (zipEntry.getName().endsWith(".md") || zipEntry.getName().endsWith(".mdc") || zipEntry.getName().endsWith(".txt"))) {
+                        byte[] bytes = zis.readAllBytes();
+                        rules.append("\n--- ").append(zipEntry.getName()).append(" ---\n");
+                        rules.append(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
                     }
-                })
-                .filter(s -> !s.isEmpty())
-                .onErrorResume(e -> {
-                    log.error("Error streaming AI response: {}", e.getMessage());
-                    return Flux.just("Error getting AI response: " + e.getMessage());
-                });
+                }
+            } catch (Exception e) {
+                log.error("Failed to extract and parse skill zip", e);
+            }
+            return rules.toString();
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
     }
+
 }

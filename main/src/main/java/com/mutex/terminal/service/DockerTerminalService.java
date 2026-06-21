@@ -8,6 +8,9 @@ import com.github.dockerjava.api.command.PullImageResultCallback;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.HostConfig;
+import com.github.dockerjava.api.model.ExposedPort;
+import com.github.dockerjava.api.model.Ports.Binding;
+import com.github.dockerjava.api.model.PortBinding;
 import com.mutex.config.LocalStorageService;
 import com.mutex.project.model.ProjectFile;
 import com.mutex.terminal.model.TerminalSession;
@@ -88,7 +91,7 @@ public class DockerTerminalService {
                         }
                     }
 
-                    // Create container with resource limits
+                    // Create container with resource limits and expose common web ports to random host ports
                     CreateContainerResponse container = dockerClient.createContainerCmd(image)
                             .withName(containerName)
                             .withTty(true)
@@ -97,11 +100,18 @@ public class DockerTerminalService {
                             .withAttachStdout(true)
                             .withAttachStderr(true)
                             .withWorkingDir("/workspace")
+                            .withExposedPorts(ExposedPort.tcp(3000), ExposedPort.tcp(5173), ExposedPort.tcp(8080), ExposedPort.tcp(4200))
                             .withHostConfig(HostConfig.newHostConfig()
                                     .withMemory((long) memoryMb * 1024 * 1024)
                                     .withCpuQuota(cpuQuota)
-                                    .withNetworkMode("none")
-                                    .withAutoRemove(false))
+                                    .withNetworkMode("bridge")
+                                    .withAutoRemove(false)
+                                    .withPortBindings(
+                                            new PortBinding(Binding.empty(), ExposedPort.tcp(3000)),
+                                            new PortBinding(Binding.empty(), ExposedPort.tcp(5173)),
+                                            new PortBinding(Binding.empty(), ExposedPort.tcp(8080)),
+                                            new PortBinding(Binding.empty(), ExposedPort.tcp(4200))
+                                    ))
                             .exec();
 
                     String containerId = container.getId();
@@ -452,5 +462,17 @@ public class DockerTerminalService {
                 }
             }
         }).subscribeOn(Schedulers.boundedElastic()).then();
+    }
+
+    public Mono<Integer> getMappedHostPort(String containerId, int containerPort) {
+        return Mono.fromCallable(() -> {
+            var inspect = dockerClient.inspectContainerCmd(containerId).exec();
+            var bindings = inspect.getNetworkSettings().getPorts().getBindings();
+            var portBinding = bindings.get(new ExposedPort(containerPort, com.github.dockerjava.api.model.InternetProtocol.TCP));
+            if (portBinding != null && portBinding.length > 0) {
+                return Integer.parseInt(portBinding[0].getHostPortSpec());
+            }
+            throw new RuntimeException("Port " + containerPort + " is not mapped.");
+        }).subscribeOn(Schedulers.boundedElastic());
     }
 }

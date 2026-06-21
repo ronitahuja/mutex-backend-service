@@ -32,6 +32,22 @@ public class LocalStorageService {
         return filePart.transferTo(path).thenReturn(key);
     }
 
+    public Mono<String> saveSkillZip(String id, FilePart filePart) {
+        String key = "skills/" + id + ".zip";
+        Path dir = Paths.get(STORAGE_DIR, "skills");
+        dir.toFile().mkdirs();
+        Path path = Paths.get(STORAGE_DIR, "skills", id + ".zip");
+        return filePart.transferTo(path).thenReturn(key);
+    }
+
+    public Mono<String> saveLogo(String id, FilePart filePart, String extension) {
+        String key = "logos/" + id + extension;
+        Path dir = Paths.get(STORAGE_DIR, "logos");
+        dir.toFile().mkdirs();
+        Path path = Paths.get(STORAGE_DIR, "logos", id + extension);
+        return filePart.transferTo(path).thenReturn(key);
+    }
+
     public InputStream getFileStream(String key) throws FileNotFoundException {
         Path path = Paths.get(STORAGE_DIR, key);
         return new FileInputStream(path.toFile());
@@ -92,10 +108,10 @@ public class LocalStorageService {
      */
     public Mono<String> saveRecordingChunk(String projectId, String userEmail, String chunkId, FilePart filePart) {
         String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
-        String key = "recordings/" + projectId + "/" + safeEmail + "/recording.webm";
+        String key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
         Path dir = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail);
         dir.toFile().mkdirs();
-        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, "recording.webm");
+        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, chunkId + ".webm");
         return org.springframework.core.io.buffer.DataBufferUtils.write(
                 filePart.content(), 
                 filePath, 

@@ -309,3 +309,41 @@ public class ScreenStreamWebSocketHandler implements WebSocketHandler {
 
 ### Repositories
 *   **`TerminalSessionRepository.java`**: Used to look up the active container for a candidate so we don't accidentally spawn duplicates.
+## 5. Web Preview Proxying (`PreviewProxyController.java`)
+
+To support viewing full-stack apps running inside the container (e.g., `npm run dev`), we expose the container's ports to the host via Docker's Bridge networking mode.
+
+```java
+@RestController
+@RequestMapping("/api/preview")
+public class PreviewProxyController {
+    // ... WebClient initialization ...
+    
+    @RequestMapping("/{sessionId}/{port}/**")
+    public Mono<Void> proxyRequest(...) {
+        // 1. Validates Session ID
+        // 2. Looks up randomly mapped host port
+        // 3. Forwards request using Spring WebClient
+        // 4. Strips X-Frame-Options and Content-Security-Policy to allow iframe embedding
+    }
+}
+```
+
+*   **Security Risk Addressed:** By default, Spring Boot apps (and many frameworks) enforce `X-Frame-Options: DENY`. Stripping this on the proxy response allows the frontend to safely render the candidate's dev server within an `iframe` in the Editor without compromising the security of the main Mutex application.
+
+## 6. Command Interception & Approval (`TerminalWebSocketHandler.java` & `TerminalController.java`)
+
+```java
+// Inside TerminalWebSocketHandler.java
+
+    private boolean isSafeCommand(String cmd) {
+        String baseCmd = cmd.split(" ")[0].toLowerCase();
+        return baseCmd.equals("npm") || baseCmd.equals("node") || baseCmd.equals("ls") 
+            || baseCmd.equals("cat") || baseCmd.equals("cd") || baseCmd.equals("pwd") 
+            || baseCmd.equals("echo") || baseCmd.equals("clear");
+    }
+```
+*   **Keystroke Buffering**: The WebSocket handler intercepts character-by-character TTY input from xterm.js. It buffers alphanumeric characters, handles backspaces (`\b`, `\u007F`), and waits for a Carriage Return (`\r`).
+*   **Approval Flow**: If an unsafe command (e.g., `rm`, `apt-get`) is detected, it pauses the `\r` character from reaching the container.
+*   **SSE Notifications**: It pushes a JSON payload via `recruiterNotificationSinks` (Server-Sent Events) to the Recruiter's dashboard.
+*   **API Execution**: `TerminalController.java` exposes `POST /api/terminal/{sessionId}/approve-command` (secured with `@PreAuthorize("hasRole('RECRUITER')")`). If approved, the `\r` is pushed to the container stream. If rejected, an ASCII `3` (`Ctrl+C`) is pushed to clear the prompt.

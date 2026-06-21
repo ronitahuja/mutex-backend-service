@@ -32,7 +32,8 @@ public class JwtAuthFilter implements WebFilter {
         String token = authHeader.substring(7);
         if (!jwtService.isValid(token)) {
             log.warn("Invalid JWT token received");
-            return chain.filter(exchange);
+            exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+            return exchange.getResponse().setComplete();
         }
         try {
             Claims claims = jwtService.parseToken(token);

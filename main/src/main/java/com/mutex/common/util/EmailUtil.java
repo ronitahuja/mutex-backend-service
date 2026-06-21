@@ -28,7 +28,7 @@ public class EmailUtil {
         log.info("===========================================");
         log.info("SENDING EMAIL TO: {}", to);
         log.info("SUBJECT: {}", subject);
-        log.info("BODY:\n{}", body);
+        log.debug("BODY:\n{}", body);
         log.info("===========================================");
 
         try {

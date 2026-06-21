@@ -3,9 +3,11 @@ package com.mutex.auth.service;
 import com.mutex.auth.dto.*;
 import com.mutex.auth.model.PracticeUser;
 import com.mutex.auth.model.RecruiterUser;
+import com.mutex.auth.model.TenantUser;
 import com.mutex.auth.model.UserRole;
 import com.mutex.auth.repository.PracticeUserRepository;
 import com.mutex.auth.repository.RecruiterUserRepository;
+import com.mutex.auth.repository.TenantUserRepository;
 import com.mutex.common.exception.ApiException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -21,6 +23,7 @@ import java.time.LocalDateTime;
 public class AuthService {
     private final PracticeUserRepository practiceUserRepository;
     private final RecruiterUserRepository recruiterUserRepository;
+    private final TenantUserRepository tenantUserRepository;
     private final com.mutex.recruiter.repository.ProjectAccessRepository projectAccessRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
@@ -63,35 +66,20 @@ public class AuthService {
                         .thenReturn(new AuthResponse("Registration successful. Please verify your email with the OTP sent.", true)));
     }
 
-    public Mono<AuthResponse> signupRecruiter(SignupRecruiterRequest request) {
-        return recruiterUserRepository.findByCompanyEmail(request.companyEmail())
-                .flatMap(existingUser -> {
-                    if (existingUser.isEmailVerified()) {
-                        return Mono.error(ApiException.conflict("Email already registered"));
+    public Mono<LoginResponse> loginTenantAdmin(LoginRequest request) {
+        return tenantUserRepository.findByEmail(request.email())
+                .switchIfEmpty(Mono.error(ApiException.unauthorized("Invalid email or password")))
+                .flatMap(user -> {
+                    if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+                        return Mono.error(ApiException.unauthorized("Invalid email or password"));
                     }
-                    existingUser.setName(request.name());
-                    existingUser.setPasswordHash(passwordEncoder.encode(request.password()));
-                    existingUser.setCompanyName(request.companyName());
-                    existingUser.setCompanyWebsite(request.companyWebsite());
-                    existingUser.setUpdatedAt(LocalDateTime.now());
-                    return recruiterUserRepository.save(existingUser);
-                })
-                .switchIfEmpty(Mono.defer(() -> {
-                    RecruiterUser user = RecruiterUser.builder()
-                            .name(request.name())
-                            .companyEmail(request.companyEmail())
-                            .passwordHash(passwordEncoder.encode(request.password()))
-                            .companyName(request.companyName())
-                            .companyWebsite(request.companyWebsite())
-                            .role(UserRole.RECRUITER)
-                            .emailVerified(false)
-                            .createdAt(LocalDateTime.now())
-                            .updatedAt(LocalDateTime.now())
-                            .build();
-                    return recruiterUserRepository.save(user);
-                }))
-                .flatMap(savedUser -> otpService.sendOtp(savedUser.getCompanyEmail(), "email-verification")
-                        .thenReturn(new AuthResponse("Registration successful. Please verify your email with the OTP sent.", true)));
+                    if (!user.isEmailVerified()) {
+                        return Mono.error(ApiException.unauthorized("Please verify your email first"));
+                    }
+                    String token = jwtService.generateToken(user.getId(), user.getEmail(), user.getRole().name());
+                    return Mono.just(new LoginResponse(token, user.getId(), user.getEmail(),
+                            user.getName(), user.getRole().name(), user.isEmailVerified()));
+                });
     }
 
     public Mono<LoginResponse> loginPractice(LoginRequest request) {

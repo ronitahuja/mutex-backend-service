@@ -177,6 +177,7 @@ public class ProjectService {
     public Mono<Void> shareProject(String projectId, ShareProjectRequest request, String recruiterId) {
         return getProjectById(projectId, false, recruiterId)
                 .flatMap(project -> {
+                    if (!"COMPLETED".equals(project.getIndexingStatus())) { throw com.mutex.common.exception.ApiException.badRequest("Cannot share or publish project while indexing is incomplete."); }
                     project.setStatus("ACTIVE");
                     return projectRepository.save(project)
                             .thenMany(Flux.fromIterable(request.emails())

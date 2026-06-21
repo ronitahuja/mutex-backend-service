@@ -43,6 +43,24 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
     private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
     private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
     private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
+    
+    // Command interception state
+    private final Map<String, StringBuilder> lineBuffers = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> pendingApproval = new ConcurrentHashMap<>();
+    
+    // Recruiter approval sinks
+    private final Map<String, Sinks.Many<Map<String, String>>> recruiterNotificationSinks = new ConcurrentHashMap<>();
+
+    private static final List<String> SAFE_COMMANDS = List.of(
+            "npm", "node", "ls", "cat", "cd", "pwd", "echo", "clear", 
+            "mkdir", "touch", "rm", "mv", "cp", "git", "yarn", "pnpm", "npx"
+    );
+
+    private boolean isSafeCommand(String cmd) {
+        if (cmd == null || cmd.trim().isEmpty()) return true;
+        String firstWord = cmd.trim().split("\\s+")[0];
+        return SAFE_COMMANDS.contains(firstWord);
+    }
 
     public void broadcastToProject(String sessionId, String message) {
         List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
@@ -52,6 +70,43 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                 sink.tryEmitNext(message);
             }
         }
+    }
+
+    public void approveCommand(String sessionId) {
+        pendingApproval.put(sessionId, false);
+        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
+        for (String wsSessionId : sessions) {
+            PipedOutputStream out = inputStreams.get(wsSessionId);
+            if (out != null) {
+                try {
+                    out.write("\r".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                } catch (IOException ignored) {}
+            }
+            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
+            if (sink != null) sink.tryEmitNext("\r\n\u001b[32mCommand Approved.\u001b[0m\r\n");
+        }
+    }
+
+    public void rejectCommand(String sessionId) {
+        pendingApproval.put(sessionId, false);
+        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
+        for (String wsSessionId : sessions) {
+            PipedOutputStream out = inputStreams.get(wsSessionId);
+            if (out != null) {
+                try {
+                    out.write(3); // Ctrl+C
+                    out.flush();
+                } catch (IOException ignored) {}
+            }
+            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
+            if (sink != null) sink.tryEmitNext("\r\n\u001b[31mCommand Rejected by Recruiter.\u001b[0m\r\n");
+        }
+    }
+
+    public Flux<Map<String, String>> subscribeToRecruiterNotifications(String projectId) {
+        Sinks.Many<Map<String, String>> sink = recruiterNotificationSinks.computeIfAbsent(projectId, k -> Sinks.many().multicast().onBackpressureBuffer());
+        return sink.asFlux();
     }
 
     @Override
@@ -210,7 +265,43 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                     PipedOutputStream out = inputStreams.get(wsSessionId);
                     if (out != null) {
                         try {
-                            out.write(command.getBytes(StandardCharsets.UTF_8));
+                            StringBuilder buffer = lineBuffers.computeIfAbsent(wsSessionId, k -> new StringBuilder());
+                            
+                            // If currently pending approval, block all typing
+                            if (pendingApproval.getOrDefault(sessionId, false)) {
+                                return Mono.empty();
+                            }
+
+                            for (char c : command.toCharArray()) {
+                                if (c == '\r') {
+                                    String fullCmd = buffer.toString().trim();
+                                    if (!isSafeCommand(fullCmd)) {
+                                        pendingApproval.put(sessionId, true);
+                                        outputSink.tryEmitNext("\r\n\u001b[33mCommand '" + fullCmd + "' pending recruiter approval...\u001b[0m\r\n");
+                                        
+                                        // Notify recruiter
+                                        Sinks.Many<Map<String, String>> recruiterSink = recruiterNotificationSinks.get(sessionId);
+                                        if (recruiterSink != null) {
+                                            recruiterSink.tryEmitNext(Map.of(
+                                                "type", "COMMAND_APPROVAL",
+                                                "command", fullCmd,
+                                                "sessionId", sessionId
+                                            ));
+                                        }
+                                        buffer.setLength(0);
+                                        continue; // Do NOT write \r to out
+                                    } else {
+                                        buffer.setLength(0);
+                                    }
+                                } else if (c == 127 || c == '\b') { // Backspace
+                                    if (buffer.length() > 0) buffer.setLength(buffer.length() - 1);
+                                } else if (c == 3) { // Ctrl+C
+                                    buffer.setLength(0);
+                                } else {
+                                    buffer.append(c);
+                                }
+                                out.write(c);
+                            }
                             out.flush();
                             dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
                         } catch (IOException e) {

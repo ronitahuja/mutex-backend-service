@@ -363,12 +363,11 @@ public class AuthService {
 ```
 * Triggers the OTP email and returns the success response to the controller.
 
-```java
-    public Mono<AuthResponse> signupRecruiter(SignupRecruiterRequest request) {
-        // ... identical logic to signupPractice, but uses recruiterUserRepository ...
+    public Mono<AuthResponse> loginTenantAdmin(LoginRequest request) {
+        // ... login logic ...
     }
 ```
-* `signupRecruiter()`: Uses the exact same logical flow but saves to the Recruiter collection.
+* `loginTenantAdmin()`: Authenticates a Tenant Admin and generates a JWT with `TENANT_ADMIN` role.
 
 ```java
     public Mono<LoginResponse> loginPractice(LoginRequest request) {
@@ -392,10 +391,13 @@ public class AuthService {
 * `generateToken()`: Mints the JWT and returns it inside a `LoginResponse` DTO.
 
 ```java
-    public Mono<LoginResponse> loginRecruiter(LoginRequest request) {
-        // ... identical logic to loginPractice, but queries recruiterUserRepository ...
+    public Mono<LoginResponse> loginTenantAdmin(LoginRequest request) {
+        return tenantUserRepository.findByEmail(request.email())
+                // ... verifies password and generates token with TENANT_ADMIN role ...
     }
 ```
+* `loginTenantAdmin()`: Authenticates a Tenant Admin using the `tenantUserRepository`.
+
 
 ```java
     public Mono<LoginResponse> verifyEmail(String email, String otp, String role) {
@@ -485,6 +487,17 @@ public class AuthService {
                             user.getRole().name(),
                             user.isEmailVerified()
                     ));
+        }
+        if ("TENANT_ADMIN".equals(role)) {
+            return tenantUserRepository.findById(userId)
+                    .switchIfEmpty(Mono.error(ApiException.notFound("User not found")))
+                    .map(user -> new TenantAdminProfileResponse(
+                            user.getId(),
+                            user.getEmail(),
+                            user.getName(),
+                            user.getCompanyName(),
+                            user.getRole().name()
+                    ));
         } else {
             return practiceUserRepository.findById(userId)
                     .switchIfEmpty(Mono.error(ApiException.notFound("User not found")))
@@ -545,7 +558,7 @@ public class AuthController {
 ```
 * Receives a POST to `/signup/practice`. `@Valid` ensures the payload passes DTO constraints. Wraps the result in an `ApiResponse`.
 
-*(This pattern repeats for all other endpoints: `signupRecruiter`, `loginPractice`, `loginRecruiter`, `verifyEmail`, `resendOtp`, `sendCandidateOtp`, `loginCandidate`)*
+*(This pattern repeats for all other endpoints: `loginPractice`, `loginRecruiter`, `loginTenantAdmin`, `verifyEmail`, `resendOtp`, `sendCandidateOtp`, `loginCandidate`)*
 
 ```java
     @GetMapping("/me")
@@ -569,11 +582,13 @@ public class AuthController {
 
 ### Models (Database Entities)
 *   **`PracticeUser.java`**: Fields: `id`, `name`, `email`, `passwordHash`, `college`, `dob`, `passoutYear`, `currentCompany`, `linkedinProfile`, `role` (Enum), `emailVerified`, `active`, `createdAt`, `updatedAt`.
-*   **`RecruiterUser.java`**: Fields: `id`, `name`, `companyEmail`, `passwordHash`, `companyName`, `companyWebsite`, `role` (Enum), `emailVerified`, `active`, `createdAt`, `updatedAt`.
-*   **`UserRole.java`**: Enum containing constants: `PRACTICE`, `RECRUITER`, `ADMIN`, `CANDIDATE`.
+*   **`TenantUser.java`**: Fields: `id`, `name`, `email`, `passwordHash`, `phone`, `companyName`, `companyLogoS3Key`, `role` (Enum), `active`, `createdAt`, `updatedAt`.
+*   **`RecruiterUser.java`**: Fields: `id`, `name`, `companyEmail`, `passwordHash`, `tenantId`, `role` (Enum), `emailVerified`, `active`, `createdAt`, `updatedAt`.
+*   **`UserRole.java`**: Enum containing constants: `PRACTICE`, `RECRUITER`, `ADMIN`, `CANDIDATE`, `TENANT_ADMIN`.
 
 ### Repositories (Database Access)
 *   **`PracticeUserRepository.java`**: `extends ReactiveMongoRepository<PracticeUser, String>`. Adds `findByEmail(String email)`.
+*   **`TenantUserRepository.java`**: `extends ReactiveMongoRepository<TenantUser, String>`. Adds `findByEmail(String email)`.
 *   **`RecruiterUserRepository.java`**: `extends ReactiveMongoRepository<RecruiterUser, String>`. Adds `findByCompanyEmail(String companyEmail)`.
 
 ### DTOs (Request/Response Payloads)
@@ -762,29 +777,26 @@ public record SignupPracticeRequest(
 * `String college` & `LocalDate dob` & `Integer passoutYear`: Fields mapping college name, date of birth, and graduation year.
 * `String currentCompany` & `String linkedinProfile`: Optional fields mapping user's current employer and LinkedIn profile.
 
-#### `SignupRecruiterRequest.java`
-Request body payload validating company recruiter signup submissions.
+
+#### `TenantAdminProfileResponse.java`
+Safe representation of a tenant admin's profile details.
 ```java
 package com.mutex.auth.dto;
 
-import jakarta.validation.constraints.Email;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Size;
-
-public record SignupRecruiterRequest(
-        @NotBlank @Size(min = 2, max = 100) String name,
-        @NotBlank @Email String companyEmail,
-        @NotBlank @Size(min = 8, max = 100) String password,
-        @NotBlank String companyName,
-        String companyWebsite
-) {
-}
+public record TenantAdminProfileResponse(
+    String id,
+    String email,
+    String name,
+    String companyName,
+    String role
+) implements UserProfile {}
 ```
 * `package com.mutex.auth.dto;`: Defines the package.
-* `import jakarta.validation.constraints...`: Imports validations.
-* `public record SignupRecruiterRequest(...)`: Declares the record.
-* `@NotBlank @Size(min = 2, max = 100) String name`: Validates name is not blank and is between 2 and 100 characters.
-* `@NotBlank @Email String companyEmail`: Validates email is not blank and formatted correctly.
-* `@NotBlank @Size(min = 8, max = 100) String password`: Validates password is not blank and is between 8 and 100 characters.
-* `@NotBlank String companyName`: Validates company name is not blank.
-* `String companyWebsite`: Optional company website URL.
+* `public record TenantAdminProfileResponse(...)`: Declares the record.
+* `String id`: Unique database identifier.
+* `String email`: Professional email address.
+* `String name`: Admin's full name.
+* `String companyName`: Associated employer name.
+* `String role`: The user's role ("TENANT_ADMIN").
+* `implements UserProfile`: Marks as user profile interface type.
+

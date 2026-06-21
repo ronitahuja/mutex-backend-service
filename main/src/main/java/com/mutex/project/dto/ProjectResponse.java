@@ -15,6 +15,7 @@ public record ProjectResponse(
         long elapsedSeconds,
         LocalDateTime createdAt,
         LocalDateTime updatedAt,
-        LocalDateTime submittedAt
+        LocalDateTime submittedAt,
+        java.util.List<LlmOptionPublic> llmOptions
 ) {
 }

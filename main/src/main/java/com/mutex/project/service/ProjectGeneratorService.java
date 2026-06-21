@@ -29,24 +29,18 @@ public class ProjectGeneratorService {
     private final String STORAGE_DIR = "storage";
     private final String PROJECTS_DIR = "projects";
 
-    @Value("${ai.openai.api-key:}")
-    private String openAiApiKey;
-
-    @Value("${ai.openai.base-url:https://api.openai.com/v1}")
-    private String openAiBaseUrl;
-
-    @Value("${ai.openai.default-model:gpt-4o}")
-    private String defaultModel;
-
-    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId) {
+    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId, String openAiApiKey, String model) {
         if (openAiApiKey == null || openAiApiKey.isEmpty()) {
             return Mono.error(ApiException.badRequest("OpenAI API key not configured"));
+        }
+        if (model == null || model.isEmpty()) {
+            return Mono.error(ApiException.badRequest("OpenAI model not configured for generation"));
         }
 
         String systemPrompt = buildGenerationSystemPrompt();
         String userPrompt = buildGenerationUserPrompt(description, dockerImage, difficulty, category, language);
 
-        return callOpenAI(systemPrompt, userPrompt)
+        return callOpenAI(systemPrompt, userPrompt, openAiApiKey, model)
                 .flatMap(aiResponse -> parseAndSaveProject(aiResponse, dockerImage, difficulty, category, language, isPublic, ownerId));
     }
 
@@ -89,9 +83,8 @@ public class ProjectGeneratorService {
     }
 
     @SuppressWarnings("unchecked")
-    private Mono<String> callOpenAI(String systemPrompt, String userPrompt) {
+    private Mono<String> callOpenAI(String systemPrompt, String userPrompt, String openAiApiKey, String model) {
         WebClient client = WebClient.builder()
-                .baseUrl(openAiBaseUrl)
                 .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + openAiApiKey)
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
@@ -101,14 +94,14 @@ public class ProjectGeneratorService {
                 Map.of("role", "user", "content", userPrompt)
         );
         Map<String, Object> requestBody = Map.of(
-                "model", defaultModel,
+                "model", model,
                 "messages", messages,
                 "max_tokens", 4096,
                 "temperature", 0.7
         );
 
         return client.post()
-                .uri("/chat/completions")
+                .uri("https://api.openai.com/v1/chat/completions")
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToMono(Map.class)
@@ -204,3 +197,4 @@ public class ProjectGeneratorService {
         }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
     }
 }
+

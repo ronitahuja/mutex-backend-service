@@ -110,8 +110,13 @@ public class SecurityConfig {
 ```java
                 .authorizeExchange(exchanges -> exchanges
                         .pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .pathMatchers("/api/auth/**", "/api/public/**", "/api/admin/auth/login", "/ws/**", "/swagger-ui/**").permitAll()
+                        .pathMatchers("/api/auth/**", "/api/public/**", "/api/admin/auth/login", "/ws/**", "/swagger-ui/**", "/actuator/health").permitAll()
                         .pathMatchers("/api/admin/**").hasRole("ADMIN")
+                        .pathMatchers("/api/recruiter/recordings/upload").authenticated()
+                        .pathMatchers("/api/recruiter/recordings/upload-url").authenticated()
+                        .pathMatchers("/api/recruiter/recordings/complete").authenticated()
+                        .pathMatchers("/api/recruiter/**").hasRole("RECRUITER")
+                        .pathMatchers("/api/practice/**").hasAnyRole("PRACTICE", "CANDIDATE")
                         .anyExchange().authenticated()
                 )
 ```
@@ -119,6 +124,8 @@ public class SecurityConfig {
 *   `.pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()`: Browsers send an `OPTIONS` "pre-flight" request before making a POST request. These requests do not contain JWTs. If we don't `permitAll()` them, Spring Security will block them with a 401 Unauthorized, and CORS will fail in the browser.
 *   `.permitAll()`: Allows unauthenticated access.
 *   `.hasRole("ADMIN")`: Checks the `Authentication` object (injected by your `jwtAuthFilter`) to see if the user's authorities list contains `ROLE_ADMIN`. If not, returns 403 Forbidden.
+*   `authenticated()` on recording upload paths: Allows practice candidates to upload their video chunks.
+*   `hasRole("RECRUITER")` and `hasAnyRole("PRACTICE", "CANDIDATE")`: Restricts modules by their respective user type.
 *   `.anyExchange().authenticated()`: Catch-all. If a URL is not explicitly listed above, the user MUST have a valid JWT.
 
 ```java
@@ -252,7 +259,7 @@ public class SecurityConfig {
     }
 ```
 *   **Params**: Takes a unique `id` and a `FilePart` (Spring WebFlux's reactive wrapper for an uploaded file).
-*   `transferTo(path)`: Streams the uploaded bytes directly from memory to the hard drive asynchronously. It returns the relative path (`key`) so it can be saved in the MongoDB database.
+*   `transferTo(path)`: Streams the uploaded bytes directly from memory to the hard drive asynchronously. It returns the relative path (`key`) so it can be saved in the MongoDB database. Note: The `saveRecordingChunk` method (not shown) also uses `chunkId` to uniquely identify WebM chunk segments instead of hardcoding `recording.webm`.
 
 ---
 

@@ -31,6 +31,9 @@ public class ProjectSession {
     private String dockerFilePath = "Dockerfile";
     @Builder.Default
     private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED
+    
+    private java.util.List<LlmOption> llmOptions;
+    
     @Builder.Default
     private long elapsedSeconds = 0; // timer
     @Builder.Default

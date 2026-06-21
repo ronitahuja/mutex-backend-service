@@ -6,6 +6,7 @@ import org.springframework.stereotype.Component;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Base64;
 
@@ -20,7 +21,7 @@ public class EncryptionUtil {
     private String encryptionKey;
 
     private SecretKeySpec getKey() {
-        byte[] keyBytes = encryptionKey.getBytes();
+        byte[] keyBytes = encryptionKey.getBytes(StandardCharsets.UTF_8);
         // Pad or truncate to 32 bytes for AES-256
         byte[] key = new byte[32];
         System.arraycopy(keyBytes, 0, key, 0, Math.min(keyBytes.length, 32));
@@ -39,7 +40,7 @@ public class EncryptionUtil {
             GCMParameterSpec parameterSpec = new GCMParameterSpec(GCM_TAG_LENGTH, iv);
             cipher.init(Cipher.ENCRYPT_MODE, getKey(), parameterSpec);
 
-            byte[] encrypted = cipher.doFinal(plainText.getBytes());
+            byte[] encrypted = cipher.doFinal(plainText.getBytes(StandardCharsets.UTF_8));
             byte[] combined = new byte[iv.length + encrypted.length];
             System.arraycopy(iv, 0, combined, 0, iv.length);
             System.arraycopy(encrypted, 0, combined, iv.length, encrypted.length);
@@ -65,7 +66,7 @@ public class EncryptionUtil {
             GCMParameterSpec parameterSpec = new GCMParameterSpec(GCM_TAG_LENGTH, iv);
             cipher.init(Cipher.DECRYPT_MODE, getKey(), parameterSpec);
 
-            return new String(cipher.doFinal(encrypted));
+            return new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8);
         } catch (Exception e) {
             throw new RuntimeException("Decryption failed", e);
         }

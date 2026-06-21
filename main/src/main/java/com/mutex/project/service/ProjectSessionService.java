@@ -43,6 +43,7 @@ public class ProjectSessionService {
                                 .projectS3Key(template.getProjectS3Key())
                                 .testCases(template.getTestCases())
                                 .dockerFilePath(template.getDockerFilePath())
+                                .llmOptions(template.getLlmOptions())
                                 .status("ACTIVE")
                                 .elapsedSeconds(0)
                                 .createdAt(LocalDateTime.now())
@@ -183,12 +184,19 @@ public class ProjectSessionService {
     }
 
     private ProjectResponse toResponse(ProjectSession session) {
+        java.util.List<com.mutex.project.dto.LlmOptionPublic> publicOptions = null;
+        if (session.getLlmOptions() != null) {
+            publicOptions = session.getLlmOptions().stream()
+                .map(opt -> new com.mutex.project.dto.LlmOptionPublic(opt.getId(), opt.getProvider(), opt.getModel()))
+                .toList();
+        }
+        
         return new ProjectResponse(
                 session.getId(), session.getUserId(), session.getUserRole(),
                 session.getProjectId(), session.getName(), session.getDescription(),
                 session.getProjectS3Key(), session.getDockerFilePath(),
                 session.getStatus(), session.getElapsedSeconds(), session.getCreatedAt(),
-                session.getUpdatedAt(), session.getSubmittedAt()
+                session.getUpdatedAt(), session.getSubmittedAt(), publicOptions
         );
     }
 }

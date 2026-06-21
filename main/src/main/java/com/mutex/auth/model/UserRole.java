@@ -1,5 +1,5 @@
 package com.mutex.auth.model;
 
 public enum UserRole {
-    PRACTICE, RECRUITER
+    PRACTICE, RECRUITER, TENANT_ADMIN
 }
