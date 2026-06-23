@@ -223,18 +223,62 @@ public class AdminController {
 *   `listTenantAdmins()`: Fetches all tenant administrators. Strips the `passwordHash` before sending to the frontend.
 
 ```java
-    @PostMapping(value = "/tenant-admins", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(value = "/tenant-admins", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
     public Mono<ApiResponse<TenantUser>> createTenantAdmin(
-            @RequestPart("name") String name,
-            @RequestPart("email") String email,
-            @RequestPart("phone") String phone,
-            @RequestPart("companyName") String companyName,
-            @RequestPart(value = "logo", required = false) FilePart logo) {
-        // ... uploads logo, builds TenantUser, sends onboarding email ...
+            @RequestPart("email") org.springframework.http.codec.multipart.FormFieldPart emailPart,
+            @RequestPart("phone") org.springframework.http.codec.multipart.FormFieldPart phonePart,
+            @RequestPart("companyName") org.springframework.http.codec.multipart.FormFieldPart companyNamePart,
+            @RequestPart("file") org.springframework.http.codec.multipart.FilePart filePart) {
+        
+        String email = emailPart.value();
+        String phone = phonePart.value();
+        String companyName = companyNamePart.value();
+
+        return tenantUserRepository.existsByEmail(email)
+                .flatMap(exists -> {
+                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
+                    String tenantId = UUID.randomUUID().toString();
+                    String originalFilename = filePart.filename();
+                    String extension = originalFilename.contains(".") ? originalFilename.substring(originalFilename.lastIndexOf(".")) : "";
+                    
+                    return localStorageService.saveLogo(tenantId, filePart, extension)
+                            .flatMap(logoKey -> {
+                                String resetToken = jwtService.generateToken(tenantId, email, "ONBOARDING");
+                                TenantUser user = TenantUser.builder()
+                                        .id(tenantId)
+                                        .email(email)
+                                        .phone(phone)
+                                        .companyName(companyName)
+                                        .companyLogoKey(logoKey)
+                                        .role(UserRole.TENANT_ADMIN)
+                                        .emailVerified(false)
+                                        .createdAt(LocalDateTime.now())
+                                        .updatedAt(LocalDateTime.now())
+                                        .build();
+                                return tenantUserRepository.save(user)
+                                        .flatMap(saved -> otpService.sendTenantOnboardingEmail(email, resetToken).thenReturn(saved));
+                            });
+                })
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Tenant Admin created successfully", saved);
+                });
     }
 ```
-*   `createTenantAdmin()`: Accepts `multipart/form-data` to handle file uploads. Uploads the company logo to local storage, saves the `TenantUser` entity, and dispatches an onboarding email with a reset token via `otpService`.
+*   `@PostMapping(value = "/tenant-admins", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)`: Configures a POST mapping for `/api/admin/tenant-admins` accepting `multipart/form-data` requests.
+*   `@RequestPart(...) FormFieldPart`: Ingests standard textual form fields (`emailPart`, `phonePart`, `companyNamePart`) as reactive parts.
+*   `@RequestPart("file") FilePart`: Extracts the uploaded company logo binary file part.
+*   `emailPart.value()`: Resolves the underlying string values from form fields synchronously.
+*   `tenantUserRepository.existsByEmail(email)`: Validates that the email has not already been registered to another tenant administrator.
+*   `ApiException.conflict("Email already registered")`: Aborts with HTTP 409 Conflict if email is not unique.
+*   `originalFilename.substring(originalFilename.lastIndexOf("."))`: Safely extracts file extension to preserve it on the storage server.
+*   `localStorageService.saveLogo(tenantId, filePart, extension)`: Saves the image stream to disk/S3 under key path `logos/{tenantId}{extension}`.
+*   `jwtService.generateToken(tenantId, email, "ONBOARDING")`: Creates a JWT reset token containing the onboarding target role constraint.
+*   `TenantUser.builder()`: Builds a `TenantUser` record setting default properties (verified: false, role: TENANT_ADMIN).
+*   `tenantUserRepository.save(user)`: Commits the new user to MongoDB.
+*   `otpService.sendTenantOnboardingEmail(email, resetToken)`: Sends an email link containing the onboarding token.
+*   `saved.setPasswordHash(null)`: Ensures the password hash is excluded from the HTTP API response.
 
 ---
 
@@ -470,7 +514,7 @@ public class ScreenRecordingService {
 
 ## 4. `TenantAdminController.java`
 
-Handles operations for Tenant Admins managing their own recruiters.
+Handles operations for Tenant Admins managing their own recruiters and their onboarding flow.
 
 ```java
 @RestController
@@ -478,53 +522,140 @@ Handles operations for Tenant Admins managing their own recruiters.
 @RequiredArgsConstructor
 @Slf4j
 public class TenantAdminController {
-    // ... Dependencies ...
+    private final TenantUserRepository tenantUserRepository;
+    private final RecruiterUserRepository recruiterUserRepository;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtService jwtService;
+    private final OtpService otpService;
 ```
+*   `@RestController`: Registers this class as a Spring REST controller.
+*   `@RequestMapping("/api/tenant-admin")`: Configures base path routing.
+*   `tenantUserRepository`: Handles query/modification of tenant profiles.
+*   `recruiterUserRepository`: Manages recruiters belonging to the organization.
+*   `passwordEncoder`: Hashes password credentials before storage.
+*   `jwtService` & `otpService`: Handles onboarding token verification and mail dispatch.
 
 ```java
     @GetMapping("/me")
-    @SecurityRequirement(name = "Bearer Authentication")
-    public Mono<ApiResponse<TenantUser>> getProfile(Authentication authentication) {
-        return tenantUserRepository.findById(authentication.getName())
-                // ... strips passwordHash and returns ...
+    public Mono<ApiResponse<TenantUser>> getProfile(Authentication auth) {
+        return tenantUserRepository.findById(auth.getName())
+                .switchIfEmpty(Mono.error(ApiException.notFound("Tenant Admin not found")))
+                .map(user -> {
+                    user.setPasswordHash(null);
+                    return ApiResponse.success("ok", user);
+                });
     }
 ```
-*   `getProfile()`: Retrieves the authenticated Tenant Admin's profile.
+*   `getProfile()`: Retrieves profile details of the currently authenticated tenant admin.
+*   `auth.getName()`: Returns the unique identifier mapped to the JWT subject.
+*   `switchIfEmpty(...)`: Raises HTTP 404 if the user is missing from MongoDB.
+*   `user.setPasswordHash(null)`: Strips sensitive password strings before sending to clients.
 
 ```java
     @GetMapping("/recruiters")
-    @SecurityRequirement(name = "Bearer Authentication")
-    public Flux<RecruiterUser> listRecruiters(Authentication authentication) {
-        return recruiterUserRepository.findByTenantId(authentication.getName())
-                // ... strips passwordHash and returns ...
+    public Flux<RecruiterUser> listRecruiters(Authentication auth) {
+        return recruiterUserRepository.findByTenantId(auth.getName())
+                .map(r -> {
+                    r.setPasswordHash(null);
+                    return r;
+                });
     }
 ```
-*   `listRecruiters()`: Lists all recruiters belonging to the current Tenant Admin based on `tenantId`.
+*   `listRecruiters()`: Lists all recruiters hired under this organization.
+*   `findByTenantId(auth.getName())`: Filters recruiters by matching their `tenantId` to the active tenant administrator's user ID.
+*   `r.setPasswordHash(null)`: Obfuscates passwords from the response list.
 
 ```java
     @PostMapping("/recruiters")
     @ResponseStatus(HttpStatus.CREATED)
-    @SecurityRequirement(name = "Bearer Authentication")
-    public Mono<ApiResponse<RecruiterUser>> addRecruiter(...) {
-        // ... builds recruiter, saves, and returns ...
+    public Mono<ApiResponse<RecruiterUser>> createRecruiter(
+            @RequestBody CreateRecruiterRequest req,
+            Authentication auth) {
+        return tenantUserRepository.findById(auth.getName())
+                .switchIfEmpty(Mono.error(ApiException.unauthorized("Not a tenant admin")))
+                .flatMap(tenant -> 
+                        recruiterUserRepository.existsByCompanyEmail(req.companyEmail())
+                                .flatMap(exists -> {
+                                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
+                                    RecruiterUser r = RecruiterUser.builder()
+                                            .id(UUID.randomUUID().toString())
+                                            .name(req.name())
+                                            .companyEmail(req.companyEmail())
+                                            .passwordHash(passwordEncoder.encode(req.password()))
+                                            .companyName(tenant.getCompanyName())
+                                            .tenantId(tenant.getId())
+                                            .role(UserRole.RECRUITER)
+                                            .emailVerified(true)
+                                            .createdAt(LocalDateTime.now())
+                                            .updatedAt(LocalDateTime.now())
+                                            .build();
+                                    return recruiterUserRepository.save(r);
+                                })
+                )
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Recruiter created", saved);
+                });
     }
 ```
-*   `addRecruiter()`: Adds a new recruiter under the current Tenant Admin's umbrella.
+*   `createRecruiter(...)`: Commits a new recruiter to the tenant admin's team.
+*   `tenantUserRepository.findById(...)`: Verifies that the creator actually has an active tenant admin profile.
+*   `existsByCompanyEmail(...)`: Confirms that the recruiter's company email is unique.
+*   `passwordEncoder.encode(req.password())`: Encrypts the recruiter's initial password.
+*   `tenant.getCompanyName()` and `tenant.getId()`: Copies the parent tenant's parameters to establish the entity link.
+*   `role(UserRole.RECRUITER)`: Formally sets the user's role.
+*   `emailVerified(true)`: Marks the account verified by default.
 
 ```java
     @DeleteMapping("/recruiters/{id}")
-    @SecurityRequirement(name = "Bearer Authentication")
-    public Mono<ApiResponse<Void>> removeRecruiter(...) {
-        // ... validates ownership via tenantId, then soft deletes ...
+    public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id, Authentication auth) {
+        return recruiterUserRepository.findById(id)
+                .flatMap(r -> {
+                    if (!auth.getName().equals(r.getTenantId())) {
+                        return Mono.error(ApiException.forbidden("Not your recruiter"));
+                    }
+                    r.setActive(0);
+                    r.setCompanyEmail(r.getCompanyEmail() + "_deleted_" + System.currentTimeMillis());
+                    return recruiterUserRepository.save(r);
+                })
+                .thenReturn(ApiResponse.success("Recruiter removed", null));
     }
 ```
-*   `removeRecruiter()`: Logically removes a recruiter, verifying that the recruiter actually belongs to the requesting Tenant Admin.
+*   `deleteRecruiter(...)`: Soft-deletes a recruiter under the tenant admin's organization.
+*   `!auth.getName().equals(r.getTenantId())`: **Security Guardrail.** Ensures tenant admins can only delete their own recruiters.
+*   `r.setActive(0)`: Changes the active state.
+*   `r.setCompanyEmail(...)`: Appends a deleted flag and timestamp to release the email string.
 
 ```java
     @PostMapping("/public/onboard")
-    public Mono<ApiResponse<String>> onboardTenantAdmin(@RequestBody OnboardTenantAdminRequest request) {
-        // ... validates token, updates password, sets active=1 ...
+    public Mono<ApiResponse<String>> onboard(@RequestBody OnboardRequest req) {
+        if (!jwtService.isValid(req.token())) {
+            return Mono.error(ApiException.badRequest("Invalid or expired token"));
+        }
+        
+        String userId = jwtService.getUserId(req.token());
+        String role = jwtService.getRole(req.token());
+        
+        if (!"ONBOARDING".equals(role)) {
+            return Mono.error(ApiException.badRequest("Invalid token purpose"));
+        }
+
+        return tenantUserRepository.findById(userId)
+                .switchIfEmpty(Mono.error(ApiException.badRequest("User not found")))
+                .flatMap(user -> {
+                    user.setPasswordHash(passwordEncoder.encode(req.password()));
+                    user.setEmailVerified(true);
+                    return tenantUserRepository.save(user);
+                })
+                .map(saved -> ApiResponse.success("Password set successfully. You can now login.", "ok"));
     }
+}
 ```
-*   `onboardTenantAdmin()`: A public endpoint that processes the password reset/onboarding logic using the token sent to the Tenant Admin's email.
+*   `onboard(...)`: Public onboarding step.
+*   `jwtService.isValid(req.token())`: Validates token integrity.
+*   `jwtService.getUserId(...)` and `jwtService.getRole(...)`: Decodes the token subject and role constraint.
+*   `"ONBOARDING".equals(role)`: **Security Guardrail.** Enforces that only token scopes intended for onboarding are accepted.
+*   `user.setPasswordHash(...)`: Encrypts the user's password.
+*   `user.setEmailVerified(true)`: Formally verifies the tenant's email address.
+*   `tenantUserRepository.save(user)`: Saves the tenant user back to the database.
 

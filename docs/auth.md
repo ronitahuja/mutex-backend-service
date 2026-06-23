@@ -277,7 +277,7 @@ public class OtpService {
             String text = "Hello!\n\n" +
                     "You have been invited to complete a coding challenge: " + projectName + ".\n\n" +
                     "Please click the link below to start:\n" +
-                    "http://localhost:5173/interview/" + projectId + "\n\n" +
+                    baseUrl + "/interview/" + projectId + "\n\n" +
                     "Good luck!\n\n" +
                     "- Mutex Team";
 
@@ -287,10 +287,29 @@ public class OtpService {
 ```
 * `sendProjectInvitation(...)`: Mails an interview challenge invite to a candidate.
 * `Mono.fromRunnable(...)`: Encapsulates the mail construct and dispatch.
-* `subject` & `text`: Builds the email template structure.
+* `subject` & `text`: Builds the email template structure. Uses `baseUrl` config.
 * `emailUtil.sendEmail(...)`: Calls the shared utility class to execute the SMTP transaction.
 * `subscribeOn(Schedulers.boundedElastic())`: Submits the runnable task to a background elastic thread.
 * `then()`: Discards results and maps to `Mono<Void>` completion.
+
+```java
+    public Mono<Void> sendTenantOnboardingEmail(String email, String resetToken) {
+        return Mono.fromRunnable(() -> {
+            String subject = "Welcome to Mutex - Set your password";
+            String text = "Hello!\n\n" +
+                    "You have been added as a Tenant Admin on Mutex.\n\n" +
+                    "Please click the link below to set your password and get onboarded:\n" +
+                    baseUrl + "/tenant-admin/onboard?token=" + resetToken + "\n\n" +
+                    "Welcome aboard!\n\n" +
+                    "- Mutex Team";
+            emailUtil.sendEmail(email, subject, text);
+        }).subscribeOn(Schedulers.boundedElastic()).then();
+    }
+```
+* `sendTenantOnboardingEmail(...)`: Sends an invitation and password reset link to newly registered Tenant Admins.
+* `baseUrl + "/tenant-admin/onboard?token=" + resetToken`: Constructs the secure onboarding link using the JWT token payload.
+* `emailUtil.sendEmail(...)`: Invokes the SMTP sender utility to transmit the email.
+* `subscribeOn(Schedulers.boundedElastic())`: Executes blocking SMTP operations on the boundedElastic scheduler pool.
 
 ```java
     private void sendOtpEmail(String to, String otp, String purpose) {
@@ -321,12 +340,18 @@ Handles the database interactions for user flows.
 public class AuthService {
     private final PracticeUserRepository practiceUserRepository;
     private final RecruiterUserRepository recruiterUserRepository;
+    private final TenantUserRepository tenantUserRepository;
     private final com.mutex.recruiter.repository.ProjectAccessRepository projectAccessRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
     private final OtpService otpService;
 ```
-* Injects all required dependencies for routing authentication logic.
+*   `@Service`: Annotates this class as a Spring Service component.
+*   `practiceUserRepository`: Accesses the candidate profile database.
+*   `recruiterUserRepository`: Accesses the recruiter accounts.
+*   `tenantUserRepository`: **New Dependency.** Accesses Tenant Admin organizational accounts.
+*   `passwordEncoder`: Handles BCrypt cryptographic password matching.
+*   `jwtService` and `otpService`: Injected dependencies to mint JWT security tokens and generate OTP codes.
 
 ```java
     public Mono<AuthResponse> signupPractice(SignupPracticeRequest request) {
@@ -337,37 +362,56 @@ public class AuthService {
                     }
                     existingUser.setName(request.name());
                     existingUser.setPasswordHash(passwordEncoder.encode(request.password()));
-                    // ... updates other fields ...
+                    existingUser.setUpdatedAt(LocalDateTime.now());
                     return practiceUserRepository.save(existingUser);
                 })
-```
-* `signupPractice()`: If the user exists in MongoDB and is verified, throws an error. If they exist but are unverified (failed OTP previously), we overwrite their old data with the new submission.
-
-```java
                 .switchIfEmpty(Mono.defer(() -> {
                     PracticeUser user = PracticeUser.builder()
-                            // ... maps request to entity ...
+                            .id(UUID.randomUUID().toString())
+                            .name(request.name())
+                            .email(request.email())
                             .passwordHash(passwordEncoder.encode(request.password()))
                             .role(UserRole.PRACTICE)
                             .emailVerified(false)
+                            .createdAt(LocalDateTime.now())
+                            .updatedAt(LocalDateTime.now())
                             .build();
                     return practiceUserRepository.save(user);
                 }))
+                .flatMap(savedUser -> otpService.sendOtp(savedUser.getEmail(), "email-verification")
+                        .thenReturn(new AuthResponse("Registration successful. Please verify your email with the OTP sent.", true)));
+    }
 ```
-* `switchIfEmpty()`: If the user doesn't exist at all, we build a new entity, explicitly setting their role to `PRACTICE` and `emailVerified` to `false`.
+*   `signupPractice(...)`: Registers a new practice candidate profile.
+*   `practiceUserRepository.findByEmail(...)`: Searches MongoDB for an existing profile with this email.
+*   `existingUser.isEmailVerified()`: Blocks registration if the email is already verified.
+*   `switchIfEmpty(...)`: If the email is unregistered, constructs a new `PracticeUser` and saves it.
+*   `otpService.sendOtp(...)`: Dispatches an verification OTP code to the user's email.
+*   `thenReturn(...)`: Wraps success results inside an `AuthResponse` envelope.
 
 ```java
-                .flatMap(savedUser -> otpService.sendOtp(savedUser.getEmail(), "email-verification")
-                        .thenReturn(new AuthResponse("Registration successful...", true)));
+    public Mono<LoginResponse> loginTenantAdmin(LoginRequest request) {
+        return tenantUserRepository.findByEmail(request.email())
+                .switchIfEmpty(Mono.error(ApiException.unauthorized("Invalid email or password")))
+                .flatMap(user -> {
+                    if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+                        return Mono.error(ApiException.unauthorized("Invalid email or password"));
+                    }
+                    if (!user.isEmailVerified()) {
+                        return Mono.error(ApiException.unauthorized("Please verify your email first"));
+                    }
+                    String token = jwtService.generateToken(user.getId(), user.getEmail(), user.getRole().name());
+                    return Mono.just(new LoginResponse(token, user.getId(), user.getEmail(),
+                            user.getName(), user.getRole().name(), user.isEmailVerified()));
+                });
     }
 ```
-* Triggers the OTP email and returns the success response to the controller.
-
-    public Mono<AuthResponse> loginTenantAdmin(LoginRequest request) {
-        // ... login logic ...
-    }
-```
-* `loginTenantAdmin()`: Authenticates a Tenant Admin and generates a JWT with `TENANT_ADMIN` role.
+*   `loginTenantAdmin(...)`: **New Method.** Authenticates a Tenant Admin user.
+*   `tenantUserRepository.findByEmail(...)`: Looks up the account in the `tenant_users` collection.
+*   `passwordEncoder.matches(...)`: Matches request password hash against the stored hash.
+*   `!user.isEmailVerified()`: Enforces email verification checks.
+*   `jwtService.generateToken(...)`: Generates a JWT token for the user.
+*   `new LoginResponse(...)`: Emits the authenticated login credentials response wrapper.
 
 ```java
     public Mono<LoginResponse> loginPractice(LoginRequest request) {
@@ -386,24 +430,16 @@ public class AuthService {
                 });
     }
 ```
-* `loginPractice()`: Looks up user. 
-* `passwordEncoder.matches()`: Safely compares the plain text password to the hashed DB password.
-* `generateToken()`: Mints the JWT and returns it inside a `LoginResponse` DTO.
-
-```java
-    public Mono<LoginResponse> loginTenantAdmin(LoginRequest request) {
-        return tenantUserRepository.findByEmail(request.email())
-                // ... verifies password and generates token with TENANT_ADMIN role ...
-    }
-```
-* `loginTenantAdmin()`: Authenticates a Tenant Admin using the `tenantUserRepository`.
-
+*   `loginPractice(...)`: Authenticates a practice candidate.
+*   `practiceUserRepository.findByEmail(...)`: Checks MongoDB for candidate profiles.
+*   `passwordEncoder.matches(...)` and `generateToken(...)`: Compares passwords and issues a session JWT token.
 
 ```java
     public Mono<LoginResponse> verifyEmail(String email, String otp, String role) {
         return otpService.verifyOtp(email, otp, "email-verification")
                 .flatMap(valid -> {
                     if (!valid) return Mono.error(ApiException.badRequest("Invalid or expired OTP"));
+```
 ```
 * `verifyEmail()`: Validates the OTP. Throws an error if invalid.
 

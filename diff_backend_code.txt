@@ -1,0 +1,2663 @@
+﻿commit 57bc6fe7f14660ed73b6a7c365b8f057a5e265f0
+Author: ronitahuja <ahujaronit321@gmail.com>
+Date:   Mon Jun 22 02:09:39 2026 +0530
+
+    tnenat admin, default model, ai settings
+
+diff --git a/main/src/main/java/com/mutex/admin/AdminController.java b/main/src/main/java/com/mutex/admin/AdminController.java
+index 02dc4b5..bf09b88 100644
+--- a/main/src/main/java/com/mutex/admin/AdminController.java
++++ b/main/src/main/java/com/mutex/admin/AdminController.java
+@@ -3,6 +3,10 @@ package com.mutex.admin;
+ import com.mutex.auth.model.RecruiterUser;
+ import com.mutex.auth.model.UserRole;
+ import com.mutex.auth.repository.RecruiterUserRepository;
++import com.mutex.auth.model.TenantUser;
++import com.mutex.auth.repository.TenantUserRepository;
++import com.mutex.auth.service.OtpService;
++import com.mutex.auth.service.JwtService;
+ import com.mutex.common.dto.ApiResponse;
+ import com.mutex.common.exception.ApiException;
+ import com.mutex.config.LocalStorageService;
+@@ -29,8 +33,11 @@ public class AdminController {
+     private final ProjectService projectService;
+     private final ProjectGeneratorService projectGeneratorService;
+     private final RecruiterUserRepository recruiterUserRepository;
++    private final TenantUserRepository tenantUserRepository;
+     private final PasswordEncoder passwordEncoder;
+     private final LocalStorageService localStorageService;
++    private final OtpService otpService;
++    private final JwtService jwtService;
+ 
+     // ΓöÇΓöÇΓöÇ PROJECTS (Formerly Templates) ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+ 
+@@ -63,8 +70,9 @@ public class AdminController {
+         String difficulty = request.get("difficulty");
+         String category = request.get("category");
+         String language = request.get("language");
++        String apiKey = request.get("apiKey");
+         // isPublic = true, ownerId = null for Admins
+-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null)
++        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null, apiKey)
+                 .map(ApiResponse::success);
+     }
+ 
+@@ -224,6 +232,60 @@ public class AdminController {
+                 .thenReturn(ApiResponse.success("Recruiter removed", null));
+     }
+ 
++    // ΓöÇΓöÇΓöÇ TENANT ADMIN ENDPOINTS ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++    @GetMapping("/tenant-admins")
++    public Flux<TenantUser> listTenantAdmins() {
++        return tenantUserRepository.findAll()
++                .map(t -> {
++                    t.setPasswordHash(null);
++                    return t;
++                });
++    }
++
++    @PostMapping(value = "/tenant-admins", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
++    @ResponseStatus(HttpStatus.CREATED)
++    public Mono<ApiResponse<TenantUser>> createTenantAdmin(
++            @RequestPart("email") org.springframework.http.codec.multipart.FormFieldPart emailPart,
++            @RequestPart("phone") org.springframework.http.codec.multipart.FormFieldPart phonePart,
++            @RequestPart("companyName") org.springframework.http.codec.multipart.FormFieldPart companyNamePart,
++            @RequestPart("file") org.springframework.http.codec.multipart.FilePart filePart) {
++        
++        String email = emailPart.value();
++        String phone = phonePart.value();
++        String companyName = companyNamePart.value();
++
++        return tenantUserRepository.existsByEmail(email)
++                .flatMap(exists -> {
++                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
++                    String tenantId = UUID.randomUUID().toString();
++                    String originalFilename = filePart.filename();
++                    String extension = originalFilename.contains(".") ? originalFilename.substring(originalFilename.lastIndexOf(".")) : "";
++                    
++                    return localStorageService.saveLogo(tenantId, filePart, extension)
++                            .flatMap(logoKey -> {
++                                String resetToken = jwtService.generateToken(tenantId, email, "ONBOARDING");
++                                TenantUser user = TenantUser.builder()
++                                        .id(tenantId)
++                                        .email(email)
++                                        .phone(phone)
++                                        .companyName(companyName)
++                                        .companyLogoKey(logoKey)
++                                        .role(UserRole.TENANT_ADMIN)
++                                        .emailVerified(false)
++                                        .createdAt(LocalDateTime.now())
++                                        .updatedAt(LocalDateTime.now())
++                                        .build();
++                                return tenantUserRepository.save(user)
++                                        .flatMap(saved -> otpService.sendTenantOnboardingEmail(email, resetToken).thenReturn(saved));
++                            });
++                })
++                .map(saved -> {
++                    saved.setPasswordHash(null);
++                    return ApiResponse.success("Tenant Admin created successfully", saved);
++                });
++    }
++
+     public record CreateRecruiterRequest(
+             String name, String companyEmail, String password,
+             String companyName, String companyWebsite) {
+diff --git a/main/src/main/java/com/mutex/ai/dto/ChatRequest.java b/main/src/main/java/com/mutex/ai/dto/ChatRequest.java
+index 90f4fbd..7fbd4b7 100644
+--- a/main/src/main/java/com/mutex/ai/dto/ChatRequest.java
++++ b/main/src/main/java/com/mutex/ai/dto/ChatRequest.java
+@@ -5,6 +5,7 @@ import jakarta.validation.constraints.NotBlank;
+ public record ChatRequest(
+         @NotBlank String message,
+         String currentFilePath,
+-        String model
++        String model,
++        String llmOptionId
+ ) {
+ }
+diff --git a/main/src/main/java/com/mutex/ai/service/AiChatService.java b/main/src/main/java/com/mutex/ai/service/AiChatService.java
+index 21d8cef..ad45731 100644
+--- a/main/src/main/java/com/mutex/ai/service/AiChatService.java
++++ b/main/src/main/java/com/mutex/ai/service/AiChatService.java
+@@ -7,12 +7,16 @@ import com.mutex.ai.model.CodeChunk;
+ import com.mutex.ai.repository.ChatSessionRepository;
+ import com.mutex.common.exception.ApiException;
+ import com.mutex.project.model.ProjectSession;
++import com.mutex.project.model.LlmOption;
+ import com.mutex.project.repository.ProjectSessionRepository;
++import com.mutex.ai.service.llm.LlmApi;
++import com.mutex.ai.service.llm.LlmApiFactory;
++import com.mutex.ai.service.llm.LlmMessageChunk;
++import com.mutex.ai.service.mcp.McpClient;
++import com.mutex.ai.service.mcp.McpToolMapper;
++import com.mutex.config.LocalStorageService;
+ import lombok.RequiredArgsConstructor;
+ import lombok.extern.slf4j.Slf4j;
+-import org.springframework.beans.factory.annotation.Value;
+-import org.springframework.http.HttpHeaders;
+-import org.springframework.http.MediaType;
+ import org.springframework.stereotype.Service;
+ import org.springframework.web.reactive.function.client.WebClient;
+ import reactor.core.publisher.Flux;
+@@ -30,50 +34,211 @@ import java.util.Map;
+ public class AiChatService {
+     private static final int MAX_HISTORY = 10;
+     private static final int MAX_SMALL_PROJECT_BYTES = 50 * 1024;
++
+     private final ChatSessionRepository chatSessionRepository;
+     private final ProjectSessionRepository projectSessionRepository;
+     private final CodeIndexingService codeIndexingService;
+-    @Value("${ai.openai.api-key:}")
+-    private String openAiApiKey;
+-    @Value("${ai.openai.base-url:https://api.openai.com/v1}")
+-    private String openAiBaseUrl;
+-    @Value("${ai.openai.default-model:gpt-4o}")
+-    private String defaultModel;
++    private final LlmApiFactory llmApiFactory;
++    private final WebClient.Builder webClientBuilder;
++    private final LocalStorageService localStorageService;
+ 
+     public Flux<String> sendMessage(String projectId, String userId, ChatRequest request) {
+         return projectSessionRepository.findById(projectId)
+-                .switchIfEmpty(Mono.error(ApiException.notFound("Project not found")))
++                .switchIfEmpty(Mono.error(new ApiException("Project not found", org.springframework.http.HttpStatus.NOT_FOUND)))
+                 .flatMapMany(project -> {
+-                    long totalBytes = 0; // TODO: Fetch from S3/Docker
+-
+-                    Mono<String> contextMono;
+-                    if (totalBytes <= MAX_SMALL_PROJECT_BYTES) {
+-                        contextMono = Mono.just(buildSmallProjectContext(project, request.currentFilePath()));
+-                    } else {
+-                        contextMono = codeIndexingService.findRelevantChunks(projectId, request.message())
+-                                .map(chunks -> buildLargeProjectContext(project, request.currentFilePath(), chunks));
+-                    }
++                    Mono<String> contextMono = Mono.just(buildSmallProjectContext(project, request.currentFilePath()));
+ 
+                     return contextMono.flatMapMany(context ->
+                             getOrCreateSession(projectId, userId)
+                                     .flatMapMany(session -> {
+-                                        String systemPrompt = buildSystemPrompt(project, context);
+-                                        List<Map<String, String>> messages = buildMessages(session, systemPrompt, request.message());
+-                                        String model = request.model() != null ? request.model() : defaultModel;
+-
+-                                        return streamCompletion(messages, model)
+-                                                .doOnComplete(() -> saveMessage(session, request.message(), "user").subscribe())
+-                                                .collectList()
+-                                                .flatMapMany(chunks -> {
+-                                                    String fullResponse = String.join("", chunks);
+-                                                    return saveAssistantMessage(session, fullResponse)
+-                                                            .thenMany(Flux.fromIterable(chunks));
++                                        String defaultSysPrompt = buildSystemPrompt(project, context);
++                                        
++                                        LlmOption selectedOption = null;
++                                        if (project.getLlmOptions() != null && request.llmOptionId() != null) {
++                                            selectedOption = project.getLlmOptions().stream()
++                                                    .filter(opt -> request.llmOptionId().equals(opt.getId()))
++                                                    .findFirst().orElse(null);
++                                        }
++
++                                        LlmOption finalSelectedOption = selectedOption;
++                                        String skillS3Key = finalSelectedOption != null ? finalSelectedOption.getSkillS3Key() : null;
++
++                                        return fetchAndParseSkillZip(skillS3Key).flatMapMany(skillRules -> {
++                                            if (finalSelectedOption == null || finalSelectedOption.getProvider() == null || finalSelectedOption.getApiKey() == null || finalSelectedOption.getApiKey().isEmpty()) {
++                                                return Flux.error(new ApiException("AI Model is not configured for this project.", org.springframework.http.HttpStatus.BAD_REQUEST));
++                                            }
++
++                                            String finalSysPrompt = defaultSysPrompt;
++                                            if (finalSelectedOption.getSystemPrompt() != null && !finalSelectedOption.getSystemPrompt().isEmpty()) {
++                                                finalSysPrompt = finalSelectedOption.getSystemPrompt() + "\n\nContext:\n" + context;
++                                            }
++
++                                            String model = finalSelectedOption.getModel();
++                                            if (model == null || model.isEmpty()) {
++                                                return Flux.error(new ApiException("AI Model name is missing from configuration.", org.springframework.http.HttpStatus.BAD_REQUEST));
++                                            }
++
++                                            Double temperature = finalSelectedOption.getTemperature();
++
++                                            if (skillRules != null && !skillRules.isEmpty()) {
++                                                finalSysPrompt += "\n\nAdditional Rules and Skills:\n" + skillRules;
++                                            }
++
++                                            String finalModel = model;
++                                            Double finalTemp = temperature;
++                                            String sysPromptToUse = finalSysPrompt;
++
++                                            List<Map<String, Object>> messages = buildMessages(session, sysPromptToUse, request.message());
++                                            
++                                            // The client might override the model if allowed, but here we strictly use the configured one
++                                            String actualModel = finalModel;
++
++                                            LlmApi llmApi = llmApiFactory.createClient(finalSelectedOption, webClientBuilder);
++
++                                            return initializeMcpClient(finalSelectedOption)
++                                                .flatMapMany(mcpContainer -> {
++                                                    McpClient mcpClient = mcpContainer.mcpClient;
++                                                    List<Map<String, Object>> rawTools = mcpContainer.tools;
++                                                    return runAgenticLoop(llmApi, mcpClient, messages, sysPromptToUse, actualModel, finalTemp, rawTools, session, request.message(), 0)
++                                                        .doFinally(signalType -> {
++                                                            if (mcpClient != null) {
++                                                                mcpClient.close();
++                                                            }
++                                                        });
+                                                 });
++                                        });
+                                     })
+                     );
+                 });
+     }
+ 
++    private static class McpContainer {
++        public final McpClient mcpClient;
++        public final List<Map<String, Object>> tools;
++        public McpContainer(McpClient mcpClient, List<Map<String, Object>> tools) {
++            this.mcpClient = mcpClient;
++            this.tools = tools;
++        }
++    }
++
++    private static final List<String> ALLOWED_MCP_COMMANDS = List.of("node", "npx", "python", "python3");
++
++    private Mono<McpContainer> initializeMcpClient(LlmOption option) {
++        if (option == null || option.getMcpConfig() == null || option.getMcpConfig().isEmpty()) {
++            return Mono.just(new McpContainer(null, new ArrayList<>()));
++        }
++        
++        try {
++            Map<String, Object> config = new com.fasterxml.jackson.databind.ObjectMapper().readValue(option.getMcpConfig(), Map.class);
++            if ("stdio".equals(config.get("transport"))) {
++                String command = (String) config.get("command");
++                if (command == null || !ALLOWED_MCP_COMMANDS.contains(command.toLowerCase())) {
++                    throw new SecurityException("Unapproved MCP command: " + command);
++                }
++                List<String> args = (List<String>) config.get("args");
++                Map<String, String> env = (Map<String, String>) config.get("env");
++                
++                McpClient client = new McpClient(new com.fasterxml.jackson.databind.ObjectMapper(), command, args, env);
++                return client.initialize()
++                        .then(client.listTools())
++                        .map(tools -> new McpContainer(client, tools))
++                        .onErrorResume(e -> {
++                            log.error("Failed to initialize MCP client", e);
++                            client.close();
++                            return Mono.just(new McpContainer(null, new ArrayList<>()));
++                        });
++            }
++            return Mono.just(new McpContainer(null, new ArrayList<>()));
++        } catch (Exception e) {
++            log.error("Failed to parse MCP config", e);
++            return Mono.just(new McpContainer(null, new ArrayList<>()));
++        }
++    }
++
++    private Flux<String> runAgenticLoop(LlmApi llmApi, McpClient mcpClient,
++                                        List<Map<String, Object>> messages, String systemPrompt,
++                                        String model, Double temperature, List<Map<String, Object>> mcpToolsRaw,
++                                        ChatSession session, String originalUserMessage, int depth) {
++        
++        if (depth > 5) {
++            return saveMessage(session, originalUserMessage, "user")
++                    .then(saveAssistantMessage(session, "\n\n*Max tool execution limit reached.*"))
++                    .thenMany(Flux.just("\n\n*Max tool execution limit reached.*"));
++        }
++
++        List<Map<String, Object>> tools = new ArrayList<>();
++        if (mcpToolsRaw != null && !mcpToolsRaw.isEmpty()) {
++            if (llmApi instanceof com.mutex.ai.service.llm.OpenAiApi) {
++                tools = McpToolMapper.toOpenAiTools(mcpToolsRaw);
++            } else if (llmApi instanceof com.mutex.ai.service.llm.ClaudeApi) {
++                tools = McpToolMapper.toClaudeTools(mcpToolsRaw);
++            } else if (llmApi instanceof com.mutex.ai.service.llm.GeminiApi) {
++                tools = McpToolMapper.toGeminiTools(mcpToolsRaw);
++            }
++        }
++
++        return llmApi.streamChat(messages, systemPrompt, model, temperature, tools)
++                .collectList()
++                .flatMapMany(chunks -> {
++                    StringBuilder fullResponse = new StringBuilder();
++                    LlmMessageChunk toolCall = null;
++                    
++                    for (LlmMessageChunk chunk : chunks) {
++                        if (chunk.getContent() != null) {
++                            fullResponse.append(chunk.getContent());
++                        }
++                        if (chunk.isToolCall()) {
++                            toolCall = chunk;
++                        }
++                    }
++                    
++                    if (toolCall != null) {
++                        Map<String, Object> toolCallMsg = new HashMap<>();
++                        toolCallMsg.put("id", toolCall.getToolCallId());
++                        toolCallMsg.put("type", "function");
++                        toolCallMsg.put("function", Map.of("name", toolCall.getToolCallName(), "arguments", toolCall.getToolCallArgs()));
++                        
++                        Map<String, Object> assistantMsg = new HashMap<>();
++                        assistantMsg.put("role", "assistant");
++                        if (fullResponse.length() > 0) {
++                            assistantMsg.put("content", fullResponse.toString());
++                        }
++                        assistantMsg.put("tool_calls", List.of(toolCallMsg));
++                        
++                        messages.add(assistantMsg);
++                        
++                        Map<String, Object> args = new HashMap<>();
++                        try {
++                            if (toolCall.getToolCallArgs() != null && !toolCall.getToolCallArgs().isEmpty()) {
++                                args = new com.fasterxml.jackson.databind.ObjectMapper().readValue(toolCall.getToolCallArgs(), Map.class);
++                            }
++                        } catch (Exception e) {
++                            log.error("Failed to parse tool arguments", e);
++                        }
++                        
++                        final LlmMessageChunk finalToolCall = toolCall;
++                        
++                        return mcpClient.callTool(finalToolCall.getToolCallName(), args)
++                                .flatMapMany(toolResult -> {
++                                    try {
++                                        messages.add(Map.of("role", "tool", "tool_call_id", finalToolCall.getToolCallId(), "name", finalToolCall.getToolCallName(), "content", new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(toolResult)));
++                                    } catch (Exception e) {
++                                        messages.add(Map.of("role", "tool", "tool_call_id", finalToolCall.getToolCallId(), "name", finalToolCall.getToolCallName(), "content", "{}"));
++                                    }
++                                    return runAgenticLoop(llmApi, mcpClient, messages, systemPrompt, model, temperature, mcpToolsRaw, session, originalUserMessage, depth + 1);
++                                })
++                                .onErrorResume(e -> {
++                                    messages.add(Map.of("role", "tool", "tool_call_id", finalToolCall.getToolCallId(), "name", finalToolCall.getToolCallName(), "content", "{\"error\": \"" + e.getMessage() + "\"}"));
++                                    return runAgenticLoop(llmApi, mcpClient, messages, systemPrompt, model, temperature, mcpToolsRaw, session, originalUserMessage, depth + 1);
++                                });
++                    } else {
++                        return saveMessage(session, originalUserMessage, "user")
++                                .then(saveAssistantMessage(session, fullResponse.toString()))
++                                .thenMany(Flux.fromIterable(chunks).mapNotNull(LlmMessageChunk::getContent));
++                    }
++                });
++    }
++
+     public Mono<ChatSession> getHistory(String projectId, String userId) {
+         return getOrCreateSession(projectId, userId);
+     }
+@@ -154,15 +319,15 @@ public class AiChatService {
+             sb.append("\nRelevant code context:\n");
+             relevantChunks.forEach(chunk -> {
+                 sb.append("\n--- ").append(chunk.getFilePath())
+-                        .append(" (chunk ").append(chunk.getChunkIndex()).append(") ---\n```\n");
+-                sb.append(chunk.getContent()).append("\n```\n");
++                        .append(" (chunk ").append(chunk.getChunkIndex()).append(") ---\n`\n");
++                sb.append(chunk.getContent()).append("\n`\n");
+             });
+         }
+         return sb.toString();
+     }
+ 
+-    private List<Map<String, String>> buildMessages(ChatSession session, String systemPrompt, String userMessage) {
+-        List<Map<String, String>> messages = new ArrayList<>();
++    private List<Map<String, Object>> buildMessages(ChatSession session, String systemPrompt, String userMessage) {
++        List<Map<String, Object>> messages = new ArrayList<>();
+         messages.add(Map.of("role", "system", "content", systemPrompt));
+ 
+         List<ChatMessage> history = session.getMessages();
+@@ -175,50 +340,28 @@ public class AiChatService {
+         return messages;
+     }
+ 
+-    @SuppressWarnings("unchecked")
+-    private Flux<String> streamCompletion(List<Map<String, String>> messages, String model) {
+-        if (openAiApiKey == null || openAiApiKey.isEmpty()) {
+-            return Flux.just("AI service not configured. Please set up your OpenAI API key.");
++    private Mono<String> fetchAndParseSkillZip(String skillS3Key) {
++        if (skillS3Key == null || skillS3Key.isEmpty()) {
++            return Mono.just("");
+         }
+-
+-        WebClient client = WebClient.builder()
+-                .baseUrl(openAiBaseUrl)
+-                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + openAiApiKey)
+-                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+-                .build();
+-
+-        Map<String, Object> requestBody = new HashMap<>();
+-        requestBody.put("model", model);
+-        requestBody.put("messages", messages);
+-        requestBody.put("stream", true);
+-        requestBody.put("max_tokens", 2048);
+-
+-        return client.post()
+-                .uri("/chat/completions")
+-                .bodyValue(requestBody)
+-                .retrieve()
+-                .bodyToFlux(String.class)
+-                .filter(line -> line.startsWith("data: ") && !line.equals("data: [DONE]"))
+-                .map(line -> {
+-                    try {
+-                        String json = line.substring(6);
+-                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+-                        List<Map<String, Object>> choices = (List<Map<String, Object>>) response.get("choices");
+-                        if (choices != null && !choices.isEmpty()) {
+-                            Map<String, Object> delta = (Map<String, Object>) choices.get(0).get("delta");
+-                            if (delta != null && delta.containsKey("content")) {
+-                                return (String) delta.get("content");
+-                            }
+-                        }
+-                        return "";
+-                    } catch (Exception e) {
+-                        return "";
++        return Mono.fromCallable(() -> {
++            StringBuilder rules = new StringBuilder();
++            try (java.io.InputStream s3Stream = localStorageService.getFileStream(skillS3Key);
++                 java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(s3Stream)) {
++                
++                java.util.zip.ZipEntry zipEntry;
++                while ((zipEntry = zis.getNextEntry()) != null) {
++                    if (!zipEntry.isDirectory() && (zipEntry.getName().endsWith(".md") || zipEntry.getName().endsWith(".mdc") || zipEntry.getName().endsWith(".txt"))) {
++                        byte[] bytes = zis.readAllBytes();
++                        rules.append("\n--- ").append(zipEntry.getName()).append(" ---\n");
++                        rules.append(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                     }
+-                })
+-                .filter(s -> !s.isEmpty())
+-                .onErrorResume(e -> {
+-                    log.error("Error streaming AI response: {}", e.getMessage());
+-                    return Flux.just("Error getting AI response: " + e.getMessage());
+-                });
++                }
++            } catch (Exception e) {
++                log.error("Failed to extract and parse skill zip", e);
++            }
++            return rules.toString();
++        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+     }
++
+ }
+diff --git a/main/src/main/java/com/mutex/ai/service/CodeIndexingService.java b/main/src/main/java/com/mutex/ai/service/CodeIndexingService.java
+index 4da687b..5a3b49d 100644
+--- a/main/src/main/java/com/mutex/ai/service/CodeIndexingService.java
++++ b/main/src/main/java/com/mutex/ai/service/CodeIndexingService.java
+@@ -2,9 +2,12 @@ package com.mutex.ai.service;
+ 
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.mutex.ai.model.CodeChunk;
++import com.mutex.project.model.Project;
+ import com.mutex.project.model.ProjectFile;
+ import com.mutex.project.model.ProjectSession;
++import com.mutex.project.repository.ProjectRepository;
+ import com.mutex.project.repository.ProjectSessionRepository;
++import com.mutex.config.LocalStorageService;
+ import lombok.RequiredArgsConstructor;
+ import lombok.extern.slf4j.Slf4j;
+ import org.springframework.beans.factory.annotation.Value;
+@@ -15,9 +18,11 @@ import org.springframework.stereotype.Service;
+ import org.springframework.web.reactive.function.client.WebClient;
+ import reactor.core.publisher.Flux;
+ import reactor.core.publisher.Mono;
++import reactor.core.scheduler.Schedulers;
+ 
+ import java.time.Duration;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -25,48 +30,85 @@ import java.util.Map;
+ @RequiredArgsConstructor
+ @Slf4j
+ public class CodeIndexingService {
+-    private static final int MAX_SMALL_PROJECT_BYTES = 50 * 1024; // 50KB
+     private static final int CHUNK_SIZE_CHARS = 2048;
+     private static final int TOP_K_CHUNKS = 5;
++    
+     private final ReactiveRedisTemplate<String, Object> redisTemplate;
++    private final ProjectRepository projectRepository;
+     private final ProjectSessionRepository projectSessionRepository;
++    private final LocalStorageService localStorageService;
+     private final ObjectMapper objectMapper;
++
+     @Value("${ai.openai.api-key:}")
+     private String openAiApiKey;
+ 
+-    @Value("${ai.openai.base-url:https://api.openai.com/v1}")
+-    private String openAiBaseUrl;
+-
+-    @Value("${ai.openai.embedding-model:text-embedding-3-small}")
+-    private String embeddingModel;
+-
+     public Mono<Void> indexProject(String projectId) {
+-        return projectSessionRepository.findById(projectId)
++        if (openAiApiKey == null || openAiApiKey.isEmpty()) {
++            log.warn("OpenAI API Key is not set, skipping indexing for project {}", projectId);
++            return projectRepository.findById(projectId)
++                    .flatMap(project -> {
++                        project.setIndexingStatus("FAILED");
++                        return projectRepository.save(project);
++                    }).then();
++        }
++
++        return projectRepository.findById(projectId)
+                 .flatMap(project -> {
+-                    long totalBytes = 0; // TODO: Fetch file metadata from S3
++                    project.setIndexingStatus("IN_PROGRESS");
++                    return projectRepository.save(project)
++                            .doOnSuccess(saved -> {
++                                Mono.defer(() -> performIndexing(saved))
++                                    .subscribeOn(Schedulers.boundedElastic())
++                                    .subscribe(
++                                        success -> log.info("Background indexing completed for project {}", projectId),
++                                        error -> log.error("Background indexing failed for project {}", projectId, error)
++                                    );
++                            })
++                            .then();
++                });
++    }
+ 
+-                    if (totalBytes <= MAX_SMALL_PROJECT_BYTES) {
+-                        log.debug("Small project {}, skipping embedding indexing", projectId);
+-                        return Mono.empty();
+-                    }
++    private Mono<Void> performIndexing(Project project) {
++        String projectId = project.getId();
++        String s3Key = project.getProjectS3Key();
++        
++        if (s3Key == null || s3Key.isEmpty()) {
++            project.setIndexingStatus("COMPLETED");
++            return projectRepository.save(project).then();
++        }
++
++        List<String> files = localStorageService.getZipFileTree(s3Key);
++        if (files.isEmpty()) {
++            project.setIndexingStatus("COMPLETED");
++            return projectRepository.save(project).then();
++        }
+ 
+-                    if (openAiApiKey == null || openAiApiKey.isEmpty()) {
+-                        log.warn("OpenAI API key not configured, skipping indexing");
++        return Flux.fromIterable(files)
++                .flatMap(filePath -> {
++                    String content = localStorageService.getZipFileContent(s3Key, filePath);
++                    if (content == null || content.trim().isEmpty()) {
+                         return Mono.empty();
+                     }
+-
+-                    return Mono.<Void>empty();
+-                })
+-                .doOnSuccess(v -> log.info("Project {} indexed successfully", projectId))
+-                .doOnError(e -> log.error("Failed to index project {}: {}", projectId, e.getMessage()));
++                    ProjectFile file = ProjectFile.builder().path(filePath).content(content).isDirectory(false).build();
++                    return indexFile(openAiApiKey, projectId, file);
++                }, 4)
++                .then(Mono.defer(() -> {
++                    project.setIndexingStatus("COMPLETED");
++                    return projectRepository.save(project).then();
++                }))
++                .onErrorResume(e -> {
++                    log.error("Indexing error for project {}: {}", projectId, e.getMessage());
++                    project.setIndexingStatus("FAILED");
++                    return projectRepository.save(project).then();
++                });
+     }
+ 
+-    private Flux<Void> indexFile(String projectId, ProjectFile file) {
++    private Flux<Void> indexFile(String apiKey, String projectId, ProjectFile file) {
+         List<String> chunks = chunkContent(file.getContent());
+         return Flux.range(0, chunks.size())
+                 .flatMap(i -> {
+                     String chunk = chunks.get(i);
+-                    return getEmbedding(chunk)
++                    return getEmbedding(apiKey, chunk)
+                             .flatMap(embedding -> {
+                                 CodeChunk codeChunk = CodeChunk.builder()
+                                         .filePath(file.getPath())
+@@ -78,13 +120,13 @@ public class CodeIndexingService {
+                                 try {
+                                     String json = objectMapper.writeValueAsString(codeChunk);
+                                     return redisTemplate.opsForValue()
+-                                            .set(key, json, Duration.ofHours(24))
++                                            .set(key, json, Duration.ofDays(30))
+                                             .then();
+                                 } catch (Exception e) {
+                                     return Mono.error(e);
+                                 }
+                             });
+-                });
++                }, 2);
+     }
+ 
+     private List<String> chunkContent(String content) {
+@@ -99,21 +141,19 @@ public class CodeIndexingService {
+     }
+ 
+     @SuppressWarnings("unchecked")
+-    private Mono<List<Double>> getEmbedding(String text) {
++    private Mono<List<Double>> getEmbedding(String apiKey, String text) {
+         WebClient client = WebClient.builder()
+-                .baseUrl(openAiBaseUrl)
+-                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + openAiApiKey)
++                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
+                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                 .build();
+ 
+-        Map<String, Object> requestBody = Map.of(
+-                "input", text,
+-                "model", embeddingModel
+-        );
++        Map<String, Object> body = new HashMap<>();
++        body.put("model", "text-embedding-3-small");
++        body.put("input", text);
+ 
+         return client.post()
+-                .uri("/embeddings")
+-                .bodyValue(requestBody)
++                .uri("https://api.openai.com/v1/embeddings")
++                .bodyValue(body)
+                 .retrieve()
+                 .bodyToMono(Map.class)
+                 .map(response -> {
+@@ -124,13 +164,16 @@ public class CodeIndexingService {
+     }
+ 
+     public Mono<List<CodeChunk>> findRelevantChunks(String projectId, String query) {
+-        if (openAiApiKey == null || openAiApiKey.isEmpty()) {
+-            return Mono.just(List.of());
+-        }
+-        return getEmbedding(query)
++        return projectSessionRepository.findById(projectId)
++                .flatMap(session -> {
++                    String apiKey = session.getLlmOptions() != null && !session.getLlmOptions().isEmpty() ? session.getLlmOptions().get(0).getApiKey() : openAiApiKey;
++                    if (apiKey == null || apiKey.isEmpty()) {
++                        return Mono.just(List.<CodeChunk>of());
++                    }
++                    return getEmbedding(apiKey, query)
+                 .flatMap(queryEmbedding -> {
+-                    if (queryEmbedding.isEmpty()) return Mono.just(List.of());
+-                    String pattern = "embedding:" + projectId + ":*";
++                    if (queryEmbedding.isEmpty()) return Mono.just(List.<CodeChunk>of());
++                    String pattern = "embedding:" + session.getProjectId() + ":*";
+                     return redisTemplate.keys(pattern)
+                             .flatMap(key -> redisTemplate.opsForValue().get(key))
+                             .flatMap(obj -> {
+@@ -151,6 +194,7 @@ public class CodeIndexingService {
+                                 return chunks.subList(0, Math.min(TOP_K_CHUNKS, chunks.size()));
+                             });
+                 });
++        });
+     }
+ 
+     private double cosineSimilarity(List<Double> a, List<Double> b) {
+diff --git a/main/src/main/java/com/mutex/ai/service/LlmModelFetchService.java b/main/src/main/java/com/mutex/ai/service/LlmModelFetchService.java
+new file mode 100644
+index 0000000..92ee5e9
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/LlmModelFetchService.java
+@@ -0,0 +1,105 @@
++package com.mutex.ai.service;
++
++import com.mutex.recruiter.dto.LlmModelDto;
++import lombok.RequiredArgsConstructor;
++import lombok.extern.slf4j.Slf4j;
++import org.springframework.stereotype.Service;
++import org.springframework.web.reactive.function.client.WebClient;
++import reactor.core.publisher.Mono;
++
++import java.util.List;
++import java.util.Map;
++import java.util.stream.Collectors;
++
++@Service
++@RequiredArgsConstructor
++@Slf4j
++public class LlmModelFetchService {
++
++    private final WebClient webClient = WebClient.builder().build();
++
++    public Mono<List<LlmModelDto>> fetchModels(String provider, String apiKey, String endpoint) {
++        if (apiKey == null || apiKey.trim().isEmpty()) {
++            return Mono.error(new IllegalArgumentException("API Key is required to fetch models"));
++        }
++
++        return switch (provider.toLowerCase()) {
++            case "openai" -> fetchOpenAiModels(apiKey, endpoint);
++            case "anthropic" -> fetchAnthropicModels(apiKey);
++            case "google", "gemini" -> fetchGeminiModels(apiKey);
++            default -> Mono.error(new IllegalArgumentException("Unsupported provider for dynamic model fetching: " + provider));
++        };
++    }
++
++    private Mono<List<LlmModelDto>> fetchOpenAiModels(String apiKey, String endpoint) {
++        String url = (endpoint != null && !endpoint.isEmpty()) ? endpoint : "https://api.openai.com/v1/models";
++        return webClient.get()
++                .uri(url)
++                .header("Authorization", "Bearer " + apiKey)
++                .retrieve()
++                .bodyToMono(Map.class)
++                .map(response -> {
++                    List<Map<String, Object>> data = (List<Map<String, Object>>) response.get("data");
++                    return data.stream()
++                            .map(m -> (String) m.get("id"))
++                            .filter(id -> id.contains("gpt") || id.contains("o1") || id.contains("o3")) // Filter to mostly chat models
++                            .sorted()
++                            .map(id -> new LlmModelDto(id, 131072)) // OpenAI API does not expose max tokens. Allow up to 128k in slider.
++                            .collect(Collectors.toList());
++                })
++                .onErrorResume(e -> {
++                    log.error("Failed to fetch OpenAI models", e);
++                    return Mono.error(new RuntimeException("Failed to fetch OpenAI models: " + e.getMessage()));
++                });
++    }
++
++    private Mono<List<LlmModelDto>> fetchAnthropicModels(String apiKey) {
++        return webClient.get()
++                .uri("https://api.anthropic.com/v1/models")
++                .header("x-api-key", apiKey)
++                .header("anthropic-version", "2023-06-01")
++                .retrieve()
++                .bodyToMono(Map.class)
++                .map(response -> {
++                    List<Map<String, Object>> data = (List<Map<String, Object>>) response.get("data");
++                    return data.stream()
++                            .map(m -> (String) m.get("id"))
++                            .sorted()
++                            .map(id -> new LlmModelDto(id, 200000)) // Anthropic API does not expose max tokens. Allow up to 200k.
++                            .collect(Collectors.toList());
++                })
++                .onErrorResume(e -> {
++                    log.error("Failed to fetch Anthropic models", e);
++                    return Mono.error(new RuntimeException("Failed to fetch Anthropic models: " + e.getMessage()));
++                });
++    }
++
++    private Mono<List<LlmModelDto>> fetchGeminiModels(String apiKey) {
++        return webClient.get()
++                .uri("https://generativelanguage.googleapis.com/v1beta/models?key=" + apiKey)
++                .retrieve()
++                .bodyToMono(Map.class)
++                .map(response -> {
++                    List<Map<String, Object>> models = (List<Map<String, Object>>) response.get("models");
++                    return models.stream()
++                            .filter(m -> {
++                                String name = (String) m.get("name");
++                                return name != null && name.contains("gemini");
++                            })
++                            .map(m -> {
++                                String id = ((String) m.get("name")).replace("models/", "");
++                                int maxTokens = 131072;
++                                if (m.containsKey("outputTokenLimit")) {
++                                    maxTokens = (Integer) m.get("outputTokenLimit");
++                                }
++                                return new LlmModelDto(id, maxTokens);
++                            })
++                            .sorted((a, b) -> a.getId().compareTo(b.getId()))
++                            .collect(Collectors.toList());
++                })
++                .onErrorResume(e -> {
++                    log.error("Failed to fetch Gemini models", e);
++                    return Mono.error(new RuntimeException("Failed to fetch Gemini models: " + e.getMessage()));
++                });
++    }
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/llm/ClaudeApi.java b/main/src/main/java/com/mutex/ai/service/llm/ClaudeApi.java
+new file mode 100644
+index 0000000..0def999
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/llm/ClaudeApi.java
+@@ -0,0 +1,111 @@
++package com.mutex.ai.service.llm;
++
++import lombok.extern.slf4j.Slf4j;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.MediaType;
++import org.springframework.web.reactive.function.client.WebClient;
++import reactor.core.publisher.Flux;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++@Slf4j
++public class ClaudeApi implements LlmApi {
++
++    private final String apiKey;
++    private final String baseUrl;
++    private final WebClient webClient;
++
++    public ClaudeApi(String apiKey, WebClient.Builder webClientBuilder) {
++        this.apiKey = apiKey;
++        this.baseUrl = "https://api.anthropic.com/v1";
++        this.webClient = webClientBuilder
++                .baseUrl(this.baseUrl)
++                .defaultHeader("x-api-key", this.apiKey)
++                .defaultHeader("anthropic-version", "2023-06-01")
++                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
++                .build();
++    }
++
++    @Override
++    @SuppressWarnings("unchecked")
++    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
++        Map<String, Object> requestBody = new HashMap<>();
++        requestBody.put("model", model != null ? model : "claude-3-5-sonnet-20241022");
++        requestBody.put("messages", messages);
++        requestBody.put("stream", true);
++        requestBody.put("max_tokens", 2048);
++        if (systemPrompt != null && !systemPrompt.isEmpty()) {
++            requestBody.put("system", systemPrompt);
++        }
++        if (temperature != null) {
++            requestBody.put("temperature", temperature);
++        }
++        if (tools != null && !tools.isEmpty()) {
++            requestBody.put("tools", tools);
++        }
++
++        StringBuilder toolCallId = new StringBuilder();
++        StringBuilder toolCallName = new StringBuilder();
++        StringBuilder toolCallArgs = new StringBuilder();
++
++        return webClient.post()
++                .uri("/messages")
++                .bodyValue(requestBody)
++                .retrieve()
++                .bodyToFlux(String.class)
++                .filter(line -> line.startsWith("data: "))
++                .mapNotNull(line -> {
++                    try {
++                        String json = line.substring(6);
++                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
++                        String type = (String) response.get("type");
++                        
++                        LlmMessageChunk chunk = new LlmMessageChunk();
++
++                        if ("content_block_delta".equals(type)) {
++                            Map<String, Object> delta = (Map<String, Object>) response.get("delta");
++                            if (delta != null) {
++                                if ("text_delta".equals(delta.get("type"))) {
++                                    chunk.setContent((String) delta.get("text"));
++                                    return chunk;
++                                } else if ("input_json_delta".equals(delta.get("type"))) {
++                                    toolCallArgs.append((String) delta.get("partial_json"));
++                                }
++                            }
++                        } else if ("content_block_start".equals(type)) {
++                            Map<String, Object> contentBlock = (Map<String, Object>) response.get("content_block");
++                            if (contentBlock != null && "tool_use".equals(contentBlock.get("type"))) {
++                                toolCallId.append((String) contentBlock.get("id"));
++                                toolCallName.append((String) contentBlock.get("name"));
++                            }
++                        } else if ("content_block_stop".equals(type)) {
++                            // If we just finished a tool block, emit it
++                            if (toolCallName.length() > 0) {
++                                chunk.setToolCallId(toolCallId.toString());
++                                chunk.setToolCallName(toolCallName.toString());
++                                chunk.setToolCallArgs(toolCallArgs.toString());
++                                
++                                // Reset builders for next possible tool in same message
++                                toolCallId.setLength(0);
++                                toolCallName.setLength(0);
++                                toolCallArgs.setLength(0);
++                                return chunk;
++                            }
++                        }
++                        
++                        return null;
++                    } catch (Exception e) {
++                        return null;
++                    }
++                })
++                .onErrorResume(e -> {
++                    log.error("Error streaming Claude response: {}", e.getMessage());
++                    LlmMessageChunk errChunk = new LlmMessageChunk();
++                    errChunk.setContent("Error getting AI response: " + e.getMessage());
++                    return Flux.just(errChunk);
++                });
++    }
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/llm/GeminiApi.java b/main/src/main/java/com/mutex/ai/service/llm/GeminiApi.java
+new file mode 100644
+index 0000000..a520fe4
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/llm/GeminiApi.java
+@@ -0,0 +1,117 @@
++package com.mutex.ai.service.llm;
++
++import lombok.extern.slf4j.Slf4j;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.MediaType;
++import org.springframework.web.reactive.function.client.WebClient;
++import reactor.core.publisher.Flux;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++@Slf4j
++public class GeminiApi implements LlmApi {
++
++    private final String apiKey;
++    private final String baseUrl;
++    private final WebClient webClient;
++
++    public GeminiApi(String apiKey, WebClient.Builder webClientBuilder) {
++        this.apiKey = apiKey;
++        this.baseUrl = "https://generativelanguage.googleapis.com/v1beta";
++        this.webClient = webClientBuilder
++                .baseUrl(this.baseUrl)
++                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
++                .build();
++    }
++
++    @Override
++    @SuppressWarnings("unchecked")
++    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
++        Map<String, Object> requestBody = new HashMap<>();
++
++        if (systemPrompt != null && !systemPrompt.isEmpty()) {
++            Map<String, Object> systemInstruction = new HashMap<>();
++            Map<String, Object> parts = new HashMap<>();
++            parts.put("text", systemPrompt);
++            systemInstruction.put("parts", parts);
++            requestBody.put("systemInstruction", systemInstruction);
++        }
++
++        List<Map<String, Object>> geminiMessages = new ArrayList<>();
++        for (Map<String, Object> msg : messages) {
++            Map<String, Object> parts = new HashMap<>();
++            // TODO: handle tool responses here? Currently we only handle string text messages in mapping
++            if (msg.containsKey("content")) {
++                parts.put("text", msg.get("content"));
++            }
++            Map<String, Object> geminiMsg = new HashMap<>();
++            // map role user -> user, assistant -> model
++            String role = "user".equals(msg.get("role")) ? "user" : "model";
++            geminiMsg.put("role", role);
++            geminiMsg.put("parts", List.of(parts));
++            geminiMessages.add(geminiMsg);
++        }
++        requestBody.put("contents", geminiMessages);
++
++        if (temperature != null) {
++            Map<String, Object> generationConfig = new HashMap<>();
++            generationConfig.put("temperature", temperature);
++            requestBody.put("generationConfig", generationConfig);
++        }
++
++        if (tools != null && !tools.isEmpty()) {
++            requestBody.put("tools", tools);
++        }
++
++        String finalModel = model != null ? model : "gemini-1.5-pro-latest";
++        String uri = "/models/" + finalModel + ":streamGenerateContent?key=" + apiKey;
++
++        return webClient.post()
++                .uri(uri)
++                .bodyValue(requestBody)
++                .retrieve()
++                .bodyToFlux(String.class)
++                .filter(line -> line.startsWith("data: "))
++                .mapNotNull(line -> {
++                    try {
++                        String json = line.substring(6);
++                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
++                        List<Map<String, Object>> candidates = (List<Map<String, Object>>) response.get("candidates");
++                        if (candidates != null && !candidates.isEmpty()) {
++                            Map<String, Object> content = (Map<String, Object>) candidates.get(0).get("content");
++                            if (content != null) {
++                                List<Map<String, Object>> parts = (List<Map<String, Object>>) content.get("parts");
++                                if (parts != null && !parts.isEmpty()) {
++                                    Map<String, Object> part = parts.get(0);
++                                    
++                                    LlmMessageChunk chunk = new LlmMessageChunk();
++                                    
++                                    if (part.containsKey("text")) {
++                                        chunk.setContent((String) part.get("text"));
++                                        return chunk;
++                                    } else if (part.containsKey("functionCall")) {
++                                        Map<String, Object> functionCall = (Map<String, Object>) part.get("functionCall");
++                                        chunk.setToolCallName((String) functionCall.get("name"));
++                                        Map<String, Object> args = (Map<String, Object>) functionCall.get("args");
++                                        chunk.setToolCallArgs(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(args));
++                                        return chunk;
++                                    }
++                                }
++                            }
++                        }
++                        return null;
++                    } catch (Exception e) {
++                        return null;
++                    }
++                })
++                .onErrorResume(e -> {
++                    log.error("Error streaming Gemini response: {}", e.getMessage());
++                    LlmMessageChunk errChunk = new LlmMessageChunk();
++                    errChunk.setContent("Error getting AI response: " + e.getMessage());
++                    return Flux.just(errChunk);
++                });
++    }
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/llm/LlmApi.java b/main/src/main/java/com/mutex/ai/service/llm/LlmApi.java
+new file mode 100644
+index 0000000..1b4d2a4
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/llm/LlmApi.java
+@@ -0,0 +1,9 @@
++package com.mutex.ai.service.llm;
++
++import reactor.core.publisher.Flux;
++import java.util.List;
++import java.util.Map;
++
++public interface LlmApi {
++    Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools);
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/llm/LlmApiFactory.java b/main/src/main/java/com/mutex/ai/service/llm/LlmApiFactory.java
+new file mode 100644
+index 0000000..011b0dc
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/llm/LlmApiFactory.java
+@@ -0,0 +1,25 @@
++package com.mutex.ai.service.llm;
++
++import com.mutex.project.model.LlmOption;
++import org.springframework.stereotype.Component;
++import org.springframework.web.reactive.function.client.WebClient;
++
++@Component
++public class LlmApiFactory {
++
++    public LlmApi createClient(LlmOption option, WebClient.Builder webClientBuilder) {
++        if (option == null || option.getProvider() == null || option.getApiKey() == null || option.getApiKey().isEmpty()) {
++            throw new IllegalArgumentException("API key not configured for this LLM");
++        }
++
++        return switch (option.getProvider().toUpperCase()) {
++            case "GEMINI" -> new GeminiApi(option.getApiKey(), webClientBuilder);
++            case "CLAUDE" -> new ClaudeApi(option.getApiKey(), webClientBuilder);
++            default -> new OpenAiApi(
++                    option.getApiKey(),
++                    webClientBuilder
++            );
++        };
++    }
++}
++
+diff --git a/main/src/main/java/com/mutex/ai/service/llm/LlmMessageChunk.java b/main/src/main/java/com/mutex/ai/service/llm/LlmMessageChunk.java
+new file mode 100644
+index 0000000..8e7a217
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/llm/LlmMessageChunk.java
+@@ -0,0 +1,15 @@
++package com.mutex.ai.service.llm;
++
++import lombok.Data;
++
++@Data
++public class LlmMessageChunk {
++    private String content;
++    private String toolCallId;
++    private String toolCallName;
++    private String toolCallArgs;
++
++    public boolean isToolCall() {
++        return toolCallName != null || toolCallArgs != null;
++    }
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/llm/OpenAiApi.java b/main/src/main/java/com/mutex/ai/service/llm/OpenAiApi.java
+new file mode 100644
+index 0000000..504d6b2
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/llm/OpenAiApi.java
+@@ -0,0 +1,121 @@
++package com.mutex.ai.service.llm;
++
++import lombok.extern.slf4j.Slf4j;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.MediaType;
++import org.springframework.web.reactive.function.client.WebClient;
++import reactor.core.publisher.Flux;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++@Slf4j
++public class OpenAiApi implements LlmApi {
++
++    private final String apiKey;
++    private final String baseUrl;
++    private final WebClient webClient;
++
++    public OpenAiApi(String apiKey, WebClient.Builder webClientBuilder) {
++        this.apiKey = apiKey;
++        this.baseUrl = "https://api.openai.com/v1";
++        this.webClient = webClientBuilder
++                .baseUrl(this.baseUrl)
++                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + this.apiKey)
++                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
++                .build();
++    }
++
++    @Override
++    @SuppressWarnings("unchecked")
++    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
++        List<Map<String, Object>> finalMessages = new ArrayList<>();
++        if (systemPrompt != null && !systemPrompt.isEmpty()) {
++            finalMessages.add(Map.of("role", "system", "content", systemPrompt));
++        }
++        finalMessages.addAll(messages);
++
++        Map<String, Object> requestBody = new HashMap<>();
++        requestBody.put("model", model);
++        requestBody.put("messages", finalMessages);
++        requestBody.put("stream", true);
++        requestBody.put("max_tokens", 2048);
++        if (temperature != null) {
++            requestBody.put("temperature", temperature);
++        }
++        
++        if (tools != null && !tools.isEmpty()) {
++            requestBody.put("tools", tools);
++        }
++
++        // Stateful accumulator for tool calls in this stream
++        StringBuilder toolCallId = new StringBuilder();
++        StringBuilder toolCallName = new StringBuilder();
++        StringBuilder toolCallArgs = new StringBuilder();
++
++        return webClient.post()
++                .uri("/chat/completions")
++                .bodyValue(requestBody)
++                .retrieve()
++                .bodyToFlux(String.class)
++                .filter(line -> line.startsWith("data: ") && !line.equals("data: [DONE]"))
++                .mapNotNull(line -> {
++                    try {
++                        String json = line.substring(6);
++                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
++                        List<Map<String, Object>> choices = (List<Map<String, Object>>) response.get("choices");
++                        if (choices != null && !choices.isEmpty()) {
++                            Map<String, Object> choice = choices.get(0);
++                            Map<String, Object> delta = (Map<String, Object>) choice.get("delta");
++                            
++                            LlmMessageChunk chunk = new LlmMessageChunk();
++                            
++                            if (delta != null) {
++                                if (delta.containsKey("content") && delta.get("content") != null) {
++                                    chunk.setContent((String) delta.get("content"));
++                                    return chunk;
++                                }
++                                
++                                if (delta.containsKey("tool_calls")) {
++                                    List<Map<String, Object>> toolCalls = (List<Map<String, Object>>) delta.get("tool_calls");
++                                    if (toolCalls != null && !toolCalls.isEmpty()) {
++                                        Map<String, Object> tc = toolCalls.get(0);
++                                        if (tc.containsKey("id") && tc.get("id") != null) {
++                                            toolCallId.append(tc.get("id"));
++                                        }
++                                        if (tc.containsKey("function")) {
++                                            Map<String, Object> func = (Map<String, Object>) tc.get("function");
++                                            if (func.containsKey("name") && func.get("name") != null) {
++                                                toolCallName.append(func.get("name"));
++                                            }
++                                            if (func.containsKey("arguments") && func.get("arguments") != null) {
++                                                toolCallArgs.append(func.get("arguments"));
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                            
++                            String finishReason = (String) choice.get("finish_reason");
++                            if ("tool_calls".equals(finishReason)) {
++                                chunk.setToolCallId(toolCallId.toString());
++                                chunk.setToolCallName(toolCallName.toString());
++                                chunk.setToolCallArgs(toolCallArgs.toString());
++                                return chunk;
++                            }
++                        }
++                        return null;
++                    } catch (Exception e) {
++                        return null;
++                    }
++                })
++                .onErrorResume(e -> {
++                    log.error("Error streaming OpenAI response: {}", e.getMessage());
++                    LlmMessageChunk errChunk = new LlmMessageChunk();
++                    errChunk.setContent("Error getting AI response: " + e.getMessage());
++                    return Flux.just(errChunk);
++                });
++    }
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/mcp/McpClient.java b/main/src/main/java/com/mutex/ai/service/mcp/McpClient.java
+new file mode 100644
+index 0000000..53f0fb2
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/mcp/McpClient.java
+@@ -0,0 +1,161 @@
++package com.mutex.ai.service.mcp;
++
++import com.fasterxml.jackson.core.JsonProcessingException;
++import com.fasterxml.jackson.core.type.TypeReference;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import lombok.extern.slf4j.Slf4j;
++import reactor.core.publisher.Mono;
++
++import java.io.*;
++import java.util.*;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicInteger;
++
++@Slf4j
++public class McpClient implements AutoCloseable {
++
++    private final ObjectMapper objectMapper;
++    private final String command;
++    private final List<String> args;
++    private final Map<String, String> env;
++
++    private Process process;
++    private BufferedReader in;
++    private BufferedWriter out;
++    private final AtomicInteger messageId = new AtomicInteger(1);
++    private final Map<Integer, MonoSinkWithTimeout> pendingRequests = new ConcurrentHashMap<>();
++
++    private static class MonoSinkWithTimeout {
++        public final reactor.core.publisher.MonoSink<Map<String, Object>> sink;
++        public MonoSinkWithTimeout(reactor.core.publisher.MonoSink<Map<String, Object>> sink) {
++            this.sink = sink;
++        }
++    }
++
++    public McpClient(ObjectMapper objectMapper, String command, List<String> args, Map<String, String> env) {
++        this.objectMapper = objectMapper;
++        this.command = command;
++        this.args = args != null ? args : new ArrayList<>();
++        this.env = env != null ? env : new HashMap<>();
++    }
++
++    public Mono<Void> initialize() {
++        return Mono.fromCallable(() -> {
++            List<String> commandLine = new ArrayList<>();
++            commandLine.add(command);
++            commandLine.addAll(args);
++
++            ProcessBuilder pb = new ProcessBuilder(commandLine);
++            if (env != null && !env.isEmpty()) {
++                pb.environment().putAll(env);
++            }
++            pb.redirectError(ProcessBuilder.Redirect.INHERIT); // print stderr to console
++            
++            this.process = pb.start();
++            this.in = new BufferedReader(new InputStreamReader(process.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
++            this.out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), java.nio.charset.StandardCharsets.UTF_8));
++
++            // Start reader thread
++            Thread readerThread = new Thread(this::readLoop);
++            readerThread.setDaemon(true);
++            readerThread.start();
++            return null;
++        }).then(sendInitializeRequest());
++    }
++
++    private void readLoop() {
++        try {
++            String line;
++            while ((line = in.readLine()) != null) {
++                if (line.trim().isEmpty()) continue;
++                try {
++                    Map<String, Object> response = objectMapper.readValue(line, new TypeReference<>() {});
++                    if (response.containsKey("id")) {
++                        Object idObj = response.get("id");
++                        if (idObj instanceof Integer || idObj instanceof String) {
++                            int id = idObj instanceof Integer ? (Integer) idObj : Integer.parseInt((String) idObj);
++                            MonoSinkWithTimeout pending = pendingRequests.remove(id);
++                            if (pending != null) {
++                                pending.sink.success(response);
++                            }
++                        }
++                    }
++                } catch (Exception e) {
++                    log.warn("Failed to parse MCP response: {}", line, e);
++                }
++            }
++        } catch (IOException e) {
++            log.error("MCP reader thread stopped", e);
++        }
++    }
++
++    private Mono<Map<String, Object>> sendRequest(String method, Map<String, Object> params) {
++        return Mono.<Map<String, Object>>create(sink -> {
++            int id = messageId.getAndIncrement();
++            pendingRequests.put(id, new MonoSinkWithTimeout(sink));
++            
++            Map<String, Object> request = new HashMap<>();
++            request.put("jsonrpc", "2.0");
++            request.put("id", id);
++            request.put("method", method);
++            if (params != null) request.put("params", params);
++
++            try {
++                String json = objectMapper.writeValueAsString(request);
++                out.write(json + "\n");
++                out.flush();
++            } catch (IOException e) {
++                pendingRequests.remove(id);
++                sink.error(e);
++            }
++        }).timeout(java.time.Duration.ofSeconds(30));
++    }
++
++    private Mono<Void> sendInitializeRequest() {
++        Map<String, Object> params = new HashMap<>();
++        params.put("protocolVersion", "2024-11-05");
++        params.put("capabilities", new HashMap<>());
++        params.put("clientInfo", Map.of("name", "mutex-backend", "version", "1.0.0"));
++
++        return sendRequest("initialize", params)
++                .flatMap(res -> sendRequest("notifications/initialized", null))
++                .then();
++    }
++
++    public Mono<List<Map<String, Object>>> listTools() {
++        return sendRequest("tools/list", new HashMap<>())
++                .map(response -> {
++                    if (response.containsKey("result")) {
++                        Map<String, Object> result = (Map<String, Object>) response.get("result");
++                        if (result.containsKey("tools")) {
++                            return (List<Map<String, Object>>) result.get("tools");
++                        }
++                    }
++                    return new ArrayList<>();
++                });
++    }
++
++    public Mono<Map<String, Object>> callTool(String name, Map<String, Object> arguments) {
++        Map<String, Object> params = new HashMap<>();
++        params.put("name", name);
++        params.put("arguments", arguments != null ? arguments : new HashMap<>());
++
++        return sendRequest("tools/call", params)
++                .map(response -> {
++                    if (response.containsKey("result")) {
++                        return (Map<String, Object>) response.get("result");
++                    }
++                    if (response.containsKey("error")) {
++                        throw new RuntimeException("MCP Tool Error: " + response.get("error"));
++                    }
++                    return new HashMap<>();
++                });
++    }
++
++    @Override
++    public void close() {
++        if (process != null && process.isAlive()) {
++            process.destroy();
++        }
++    }
++}
+diff --git a/main/src/main/java/com/mutex/ai/service/mcp/McpToolMapper.java b/main/src/main/java/com/mutex/ai/service/mcp/McpToolMapper.java
+new file mode 100644
+index 0000000..04f5168
+--- /dev/null
++++ b/main/src/main/java/com/mutex/ai/service/mcp/McpToolMapper.java
+@@ -0,0 +1,69 @@
++package com.mutex.ai.service.mcp;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++public class McpToolMapper {
++
++    /**
++     * Converts a list of MCP tools to OpenAI tool format.
++     */
++    public static List<Map<String, Object>> toOpenAiTools(List<Map<String, Object>> mcpTools) {
++        List<Map<String, Object>> openAiTools = new ArrayList<>();
++        if (mcpTools == null) return openAiTools;
++
++        for (Map<String, Object> tool : mcpTools) {
++            Map<String, Object> function = new HashMap<>();
++            function.put("name", tool.get("name"));
++            function.put("description", tool.get("description"));
++            function.put("parameters", tool.get("inputSchema"));
++
++            Map<String, Object> openAiTool = new HashMap<>();
++            openAiTool.put("type", "function");
++            openAiTool.put("function", function);
++
++            openAiTools.add(openAiTool);
++        }
++        return openAiTools;
++    }
++
++    /**
++     * Converts a list of MCP tools to Claude tool format.
++     */
++    public static List<Map<String, Object>> toClaudeTools(List<Map<String, Object>> mcpTools) {
++        List<Map<String, Object>> claudeTools = new ArrayList<>();
++        if (mcpTools == null) return claudeTools;
++
++        for (Map<String, Object> tool : mcpTools) {
++            Map<String, Object> claudeTool = new HashMap<>();
++            claudeTool.put("name", tool.get("name"));
++            claudeTool.put("description", tool.get("description"));
++            claudeTool.put("input_schema", tool.get("inputSchema"));
++
++            claudeTools.add(claudeTool);
++        }
++        return claudeTools;
++    }
++
++    /**
++     * Converts a list of MCP tools to Gemini tool format.
++     */
++    public static List<Map<String, Object>> toGeminiTools(List<Map<String, Object>> mcpTools) {
++        List<Map<String, Object>> functionDeclarations = new ArrayList<>();
++        if (mcpTools == null) return new ArrayList<>();
++
++        for (Map<String, Object> tool : mcpTools) {
++            Map<String, Object> function = new HashMap<>();
++            function.put("name", tool.get("name"));
++            function.put("description", tool.get("description"));
++            function.put("parameters", tool.get("inputSchema"));
++            functionDeclarations.add(function);
++        }
++
++        Map<String, Object> geminiTool = new HashMap<>();
++        geminiTool.put("functionDeclarations", functionDeclarations);
++        return List.of(geminiTool);
++    }
++}
+diff --git a/main/src/main/java/com/mutex/auth/controller/AuthController.java b/main/src/main/java/com/mutex/auth/controller/AuthController.java
+index 457e147..03cd7d6 100644
+--- a/main/src/main/java/com/mutex/auth/controller/AuthController.java
++++ b/main/src/main/java/com/mutex/auth/controller/AuthController.java
+@@ -31,13 +31,11 @@ public class AuthController {
+                 .map(resp -> ApiResponse.success("Registration successful", resp));
+     }
+ 
+-    @PostMapping("/signup/recruiter")
+-    @ResponseStatus(HttpStatus.CREATED)
+-    @Operation(summary = "Register a new recruiter user")
+-    public Mono<ApiResponse<AuthResponse>> signupRecruiter(@Valid @RequestBody SignupRecruiterRequest request) {
+-        log.info("Recruiter signup: {}", request.companyEmail());
+-        return authService.signupRecruiter(request)
+-                .map(resp -> ApiResponse.success("Registration successful", resp));
++    @PostMapping("/login/tenant-admin")
++    @Operation(summary = "Login as tenant admin")
++    public Mono<ApiResponse<LoginResponse>> loginTenantAdmin(@Valid @RequestBody LoginRequest request) {
++        return authService.loginTenantAdmin(request)
++                .map(resp -> ApiResponse.success("Login successful", resp));
+     }
+ 
+     @PostMapping("/login/practice")
+diff --git a/main/src/main/java/com/mutex/auth/filter/JwtAuthFilter.java b/main/src/main/java/com/mutex/auth/filter/JwtAuthFilter.java
+index 61e2469..d463c78 100644
+--- a/main/src/main/java/com/mutex/auth/filter/JwtAuthFilter.java
++++ b/main/src/main/java/com/mutex/auth/filter/JwtAuthFilter.java
+@@ -32,7 +32,8 @@ public class JwtAuthFilter implements WebFilter {
+         String token = authHeader.substring(7);
+         if (!jwtService.isValid(token)) {
+             log.warn("Invalid JWT token received");
+-            return chain.filter(exchange);
++            exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
++            return exchange.getResponse().setComplete();
+         }
+         try {
+             Claims claims = jwtService.parseToken(token);
+diff --git a/main/src/main/java/com/mutex/auth/model/RecruiterUser.java b/main/src/main/java/com/mutex/auth/model/RecruiterUser.java
+index dc7e446..bec5500 100644
+--- a/main/src/main/java/com/mutex/auth/model/RecruiterUser.java
++++ b/main/src/main/java/com/mutex/auth/model/RecruiterUser.java
+@@ -26,6 +26,7 @@ public class RecruiterUser {
+     private String passwordHash;
+     private String companyName;
+     private String companyWebsite;
++    private String tenantId;
+     @Builder.Default
+     private UserRole role = UserRole.RECRUITER;
+     @Builder.Default
+diff --git a/main/src/main/java/com/mutex/auth/model/TenantUser.java b/main/src/main/java/com/mutex/auth/model/TenantUser.java
+new file mode 100644
+index 0000000..788eb50
+--- /dev/null
++++ b/main/src/main/java/com/mutex/auth/model/TenantUser.java
+@@ -0,0 +1,40 @@
++package com.mutex.auth.model;
++
++import lombok.AllArgsConstructor;
++import lombok.Builder;
++import lombok.Data;
++import lombok.NoArgsConstructor;
++import org.springframework.data.annotation.Id;
++import org.springframework.data.mongodb.core.index.Indexed;
++import org.springframework.data.mongodb.core.mapping.Document;
++
++import java.time.LocalDateTime;
++
++@Data
++@Builder
++@NoArgsConstructor
++@AllArgsConstructor
++@Document(collection = "tenant_users")
++public class TenantUser {
++    @Builder.Default
++    private int active = 1;
++    @Id
++    private String id;
++    private String name;
++    @Indexed(unique = true)
++    private String email;
++    private String passwordHash;
++    private String phone;
++    private String companyName;
++    private String companyLogoKey; // path to logo in local storage
++    
++
++    @Builder.Default
++    private UserRole role = UserRole.TENANT_ADMIN;
++    @Builder.Default
++    private boolean emailVerified = false;
++    @Builder.Default
++    private LocalDateTime createdAt = LocalDateTime.now();
++    @Builder.Default
++    private LocalDateTime updatedAt = LocalDateTime.now();
++}
+diff --git a/main/src/main/java/com/mutex/auth/model/UserRole.java b/main/src/main/java/com/mutex/auth/model/UserRole.java
+index 42779cd..8a9eaab 100644
+--- a/main/src/main/java/com/mutex/auth/model/UserRole.java
++++ b/main/src/main/java/com/mutex/auth/model/UserRole.java
+@@ -1,5 +1,5 @@
+ package com.mutex.auth.model;
+ 
+ public enum UserRole {
+-    PRACTICE, RECRUITER
++    PRACTICE, RECRUITER, TENANT_ADMIN
+ }
+diff --git a/main/src/main/java/com/mutex/auth/repository/RecruiterUserRepository.java b/main/src/main/java/com/mutex/auth/repository/RecruiterUserRepository.java
+index 12b0766..b8f88c1 100644
+--- a/main/src/main/java/com/mutex/auth/repository/RecruiterUserRepository.java
++++ b/main/src/main/java/com/mutex/auth/repository/RecruiterUserRepository.java
+@@ -23,4 +23,7 @@ public interface RecruiterUserRepository extends ReactiveMongoRepository<Recruit
+ 
+     @Query("{ 'active': 1 }")
+     Flux<RecruiterUser> findAll();
++
++    @Query("{ 'tenantId': ?0, 'active': 1 }")
++    Flux<RecruiterUser> findByTenantId(String tenantId);
+ }
+diff --git a/main/src/main/java/com/mutex/auth/repository/TenantUserRepository.java b/main/src/main/java/com/mutex/auth/repository/TenantUserRepository.java
+new file mode 100644
+index 0000000..542b051
+--- /dev/null
++++ b/main/src/main/java/com/mutex/auth/repository/TenantUserRepository.java
+@@ -0,0 +1,17 @@
++package com.mutex.auth.repository;
++
++import com.mutex.auth.model.TenantUser;
++import org.springframework.data.mongodb.repository.ReactiveMongoRepository;
++import org.springframework.data.mongodb.repository.Query;
++import org.springframework.stereotype.Repository;
++import reactor.core.publisher.Mono;
++
++@Repository
++public interface TenantUserRepository extends ReactiveMongoRepository<TenantUser, String> {
++    Mono<TenantUser> findByEmail(String email);
++    Mono<Boolean> existsByEmail(String email);
++    Mono<Boolean> existsByEmailAndActive(String email, int active);
++
++    @Query("{ '_id': ?0, 'active': 1 }")
++    Mono<TenantUser> findById(String id);
++}
+diff --git a/main/src/main/java/com/mutex/auth/service/AuthService.java b/main/src/main/java/com/mutex/auth/service/AuthService.java
+index 5fe914f..f31bebd 100644
+--- a/main/src/main/java/com/mutex/auth/service/AuthService.java
++++ b/main/src/main/java/com/mutex/auth/service/AuthService.java
+@@ -3,9 +3,11 @@ package com.mutex.auth.service;
+ import com.mutex.auth.dto.*;
+ import com.mutex.auth.model.PracticeUser;
+ import com.mutex.auth.model.RecruiterUser;
++import com.mutex.auth.model.TenantUser;
+ import com.mutex.auth.model.UserRole;
+ import com.mutex.auth.repository.PracticeUserRepository;
+ import com.mutex.auth.repository.RecruiterUserRepository;
++import com.mutex.auth.repository.TenantUserRepository;
+ import com.mutex.common.exception.ApiException;
+ import lombok.RequiredArgsConstructor;
+ import lombok.extern.slf4j.Slf4j;
+@@ -21,6 +23,7 @@ import java.time.LocalDateTime;
+ public class AuthService {
+     private final PracticeUserRepository practiceUserRepository;
+     private final RecruiterUserRepository recruiterUserRepository;
++    private final TenantUserRepository tenantUserRepository;
+     private final com.mutex.recruiter.repository.ProjectAccessRepository projectAccessRepository;
+     private final PasswordEncoder passwordEncoder;
+     private final JwtService jwtService;
+@@ -63,35 +66,20 @@ public class AuthService {
+                         .thenReturn(new AuthResponse("Registration successful. Please verify your email with the OTP sent.", true)));
+     }
+ 
+-    public Mono<AuthResponse> signupRecruiter(SignupRecruiterRequest request) {
+-        return recruiterUserRepository.findByCompanyEmail(request.companyEmail())
+-                .flatMap(existingUser -> {
+-                    if (existingUser.isEmailVerified()) {
+-                        return Mono.error(ApiException.conflict("Email already registered"));
++    public Mono<LoginResponse> loginTenantAdmin(LoginRequest request) {
++        return tenantUserRepository.findByEmail(request.email())
++                .switchIfEmpty(Mono.error(ApiException.unauthorized("Invalid email or password")))
++                .flatMap(user -> {
++                    if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
++                        return Mono.error(ApiException.unauthorized("Invalid email or password"));
+                     }
+-                    existingUser.setName(request.name());
+-                    existingUser.setPasswordHash(passwordEncoder.encode(request.password()));
+-                    existingUser.setCompanyName(request.companyName());
+-                    existingUser.setCompanyWebsite(request.companyWebsite());
+-                    existingUser.setUpdatedAt(LocalDateTime.now());
+-                    return recruiterUserRepository.save(existingUser);
+-                })
+-                .switchIfEmpty(Mono.defer(() -> {
+-                    RecruiterUser user = RecruiterUser.builder()
+-                            .name(request.name())
+-                            .companyEmail(request.companyEmail())
+-                            .passwordHash(passwordEncoder.encode(request.password()))
+-                            .companyName(request.companyName())
+-                            .companyWebsite(request.companyWebsite())
+-                            .role(UserRole.RECRUITER)
+-                            .emailVerified(false)
+-                            .createdAt(LocalDateTime.now())
+-                            .updatedAt(LocalDateTime.now())
+-                            .build();
+-                    return recruiterUserRepository.save(user);
+-                }))
+-                .flatMap(savedUser -> otpService.sendOtp(savedUser.getCompanyEmail(), "email-verification")
+-                        .thenReturn(new AuthResponse("Registration successful. Please verify your email with the OTP sent.", true)));
++                    if (!user.isEmailVerified()) {
++                        return Mono.error(ApiException.unauthorized("Please verify your email first"));
++                    }
++                    String token = jwtService.generateToken(user.getId(), user.getEmail(), user.getRole().name());
++                    return Mono.just(new LoginResponse(token, user.getId(), user.getEmail(),
++                            user.getName(), user.getRole().name(), user.isEmailVerified()));
++                });
+     }
+ 
+     public Mono<LoginResponse> loginPractice(LoginRequest request) {
+diff --git a/main/src/main/java/com/mutex/auth/service/OtpService.java b/main/src/main/java/com/mutex/auth/service/OtpService.java
+index c83af2e..9ff99a0 100644
+--- a/main/src/main/java/com/mutex/auth/service/OtpService.java
++++ b/main/src/main/java/com/mutex/auth/service/OtpService.java
+@@ -26,6 +26,9 @@ public class OtpService {
+     @Value("${otp.length:6}")
+     private int otpLength;
+ 
++    @Value("${app.base-url:http://localhost:5173}")
++    private String baseUrl;
++
+     private String generateOtp() {
+         int bound = (int) Math.pow(10, otpLength);
+         return String.format("%0" + otpLength + "d", random.nextInt(bound));
+@@ -61,7 +64,7 @@ public class OtpService {
+             String text = "Hello!\n\n" +
+                     "You have been invited to complete a coding challenge: " + projectName + ".\n\n" +
+                     "Please click the link below to start:\n" +
+-                    "http://localhost:5173/interview/" + projectId + "\n\n" +
++                    baseUrl + "/interview/" + projectId + "\n\n" +
+                     "Good luck!\n\n" +
+                     "- Mutex Team";
+ 
+@@ -69,6 +72,19 @@ public class OtpService {
+         }).subscribeOn(Schedulers.boundedElastic()).then();
+     }
+ 
++    public Mono<Void> sendTenantOnboardingEmail(String email, String resetToken) {
++        return Mono.fromRunnable(() -> {
++            String subject = "Welcome to Mutex - Set your password";
++            String text = "Hello!\n\n" +
++                    "You have been added as a Tenant Admin on Mutex.\n\n" +
++                    "Please click the link below to set your password and get onboarded:\n" +
++                    baseUrl + "/tenant-admin/onboard?token=" + resetToken + "\n\n" +
++                    "Welcome aboard!\n\n" +
++                    "- Mutex Team";
++            emailUtil.sendEmail(email, subject, text);
++        }).subscribeOn(Schedulers.boundedElastic()).then();
++    }
++
+     private void sendOtpEmail(String to, String otp, String purpose) {
+         String subject = "Mutex - Your OTP for " + purpose;
+         String text = "Your OTP is: " + otp + "\n\n" +
+diff --git a/main/src/main/java/com/mutex/common/util/EmailUtil.java b/main/src/main/java/com/mutex/common/util/EmailUtil.java
+index 7863479..3d4cbb9 100644
+--- a/main/src/main/java/com/mutex/common/util/EmailUtil.java
++++ b/main/src/main/java/com/mutex/common/util/EmailUtil.java
+@@ -28,7 +28,7 @@ public class EmailUtil {
+         log.info("===========================================");
+         log.info("SENDING EMAIL TO: {}", to);
+         log.info("SUBJECT: {}", subject);
+-        log.info("BODY:\n{}", body);
++        log.debug("BODY:\n{}", body);
+         log.info("===========================================");
+ 
+         try {
+diff --git a/main/src/main/java/com/mutex/common/util/EncryptionUtil.java b/main/src/main/java/com/mutex/common/util/EncryptionUtil.java
+index 830aefc..9090116 100644
+--- a/main/src/main/java/com/mutex/common/util/EncryptionUtil.java
++++ b/main/src/main/java/com/mutex/common/util/EncryptionUtil.java
+@@ -6,6 +6,7 @@ import org.springframework.stereotype.Component;
+ import javax.crypto.Cipher;
+ import javax.crypto.spec.GCMParameterSpec;
+ import javax.crypto.spec.SecretKeySpec;
++import java.nio.charset.StandardCharsets;
+ import java.security.SecureRandom;
+ import java.util.Base64;
+ 
+@@ -20,7 +21,7 @@ public class EncryptionUtil {
+     private String encryptionKey;
+ 
+     private SecretKeySpec getKey() {
+-        byte[] keyBytes = encryptionKey.getBytes();
++        byte[] keyBytes = encryptionKey.getBytes(StandardCharsets.UTF_8);
+         // Pad or truncate to 32 bytes for AES-256
+         byte[] key = new byte[32];
+         System.arraycopy(keyBytes, 0, key, 0, Math.min(keyBytes.length, 32));
+@@ -39,7 +40,7 @@ public class EncryptionUtil {
+             GCMParameterSpec parameterSpec = new GCMParameterSpec(GCM_TAG_LENGTH, iv);
+             cipher.init(Cipher.ENCRYPT_MODE, getKey(), parameterSpec);
+ 
+-            byte[] encrypted = cipher.doFinal(plainText.getBytes());
++            byte[] encrypted = cipher.doFinal(plainText.getBytes(StandardCharsets.UTF_8));
+             byte[] combined = new byte[iv.length + encrypted.length];
+             System.arraycopy(iv, 0, combined, 0, iv.length);
+             System.arraycopy(encrypted, 0, combined, iv.length, encrypted.length);
+@@ -65,7 +66,7 @@ public class EncryptionUtil {
+             GCMParameterSpec parameterSpec = new GCMParameterSpec(GCM_TAG_LENGTH, iv);
+             cipher.init(Cipher.DECRYPT_MODE, getKey(), parameterSpec);
+ 
+-            return new String(cipher.doFinal(encrypted));
++            return new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8);
+         } catch (Exception e) {
+             throw new RuntimeException("Decryption failed", e);
+         }
+diff --git a/main/src/main/java/com/mutex/config/LocalStorageService.java b/main/src/main/java/com/mutex/config/LocalStorageService.java
+index 409fe74..52acee6 100644
+--- a/main/src/main/java/com/mutex/config/LocalStorageService.java
++++ b/main/src/main/java/com/mutex/config/LocalStorageService.java
+@@ -32,6 +32,22 @@ public class LocalStorageService {
+         return filePart.transferTo(path).thenReturn(key);
+     }
+ 
++    public Mono<String> saveSkillZip(String id, FilePart filePart) {
++        String key = "skills/" + id + ".zip";
++        Path dir = Paths.get(STORAGE_DIR, "skills");
++        dir.toFile().mkdirs();
++        Path path = Paths.get(STORAGE_DIR, "skills", id + ".zip");
++        return filePart.transferTo(path).thenReturn(key);
++    }
++
++    public Mono<String> saveLogo(String id, FilePart filePart, String extension) {
++        String key = "logos/" + id + extension;
++        Path dir = Paths.get(STORAGE_DIR, "logos");
++        dir.toFile().mkdirs();
++        Path path = Paths.get(STORAGE_DIR, "logos", id + extension);
++        return filePart.transferTo(path).thenReturn(key);
++    }
++
+     public InputStream getFileStream(String key) throws FileNotFoundException {
+         Path path = Paths.get(STORAGE_DIR, key);
+         return new FileInputStream(path.toFile());
+@@ -92,10 +108,10 @@ public class LocalStorageService {
+      */
+     public Mono<String> saveRecordingChunk(String projectId, String userEmail, String chunkId, FilePart filePart) {
+         String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
+-        String key = "recordings/" + projectId + "/" + safeEmail + "/recording.webm";
++        String key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
+         Path dir = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail);
+         dir.toFile().mkdirs();
+-        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, "recording.webm");
++        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, chunkId + ".webm");
+         return org.springframework.core.io.buffer.DataBufferUtils.write(
+                 filePart.content(), 
+                 filePath, 
+diff --git a/main/src/main/java/com/mutex/config/SecurityConfig.java b/main/src/main/java/com/mutex/config/SecurityConfig.java
+index e03642f..57a50aa 100644
+--- a/main/src/main/java/com/mutex/config/SecurityConfig.java
++++ b/main/src/main/java/com/mutex/config/SecurityConfig.java
+@@ -5,6 +5,7 @@ import lombok.RequiredArgsConstructor;
+ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.security.config.annotation.web.reactive.EnableWebFluxSecurity;
++import org.springframework.security.config.annotation.method.configuration.EnableReactiveMethodSecurity;
+ import org.springframework.security.config.web.server.SecurityWebFiltersOrder;
+ import org.springframework.security.config.web.server.ServerHttpSecurity;
+ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+@@ -13,6 +14,7 @@ import org.springframework.security.web.server.SecurityWebFilterChain;
+ 
+ @Configuration
+ @EnableWebFluxSecurity
++@EnableReactiveMethodSecurity
+ @RequiredArgsConstructor
+ public class SecurityConfig {
+     private final JwtAuthFilter jwtAuthFilter;
+@@ -32,11 +34,21 @@ public class SecurityConfig {
+                         .pathMatchers("/api/auth/**").permitAll()
+                         .pathMatchers("/api/public/**").permitAll()
+                         .pathMatchers("/api/admin/auth/login").permitAll()
++                        .pathMatchers("/api/tenant-admin/public/**").permitAll()
+                         .pathMatchers("/ws/**").permitAll()
+                         .pathMatchers("/swagger-ui/**", "/v3/api-docs/**", "/webjars/**").permitAll()
+                         .pathMatchers("/actuator/health").permitAll()
+                         // Admin routes require ADMIN role
+                         .pathMatchers("/api/admin/**").hasRole("ADMIN")
++                        // Tenant Admin routes
++                        .pathMatchers("/api/tenant-admin/**").hasRole("TENANT_ADMIN")
++                        // Candidate recording routes
++                        .pathMatchers("/api/recruiter/recordings/upload").authenticated()
++                        .pathMatchers("/api/recruiter/recordings/upload-url").authenticated()
++                        .pathMatchers("/api/recruiter/recordings/complete").authenticated()
++                        // Role-specific routes
++                        .pathMatchers("/api/recruiter/**").hasRole("RECRUITER")
++                        .pathMatchers("/api/practice/**").hasAnyRole("PRACTICE", "CANDIDATE")
+                         // Everything else requires authentication
+                         .anyExchange().authenticated()
+                 )
+diff --git a/main/src/main/java/com/mutex/config/WebConfig.java b/main/src/main/java/com/mutex/config/WebConfig.java
+new file mode 100644
+index 0000000..73581f1
+--- /dev/null
++++ b/main/src/main/java/com/mutex/config/WebConfig.java
+@@ -0,0 +1,17 @@
++package com.mutex.config;
++
++import org.springframework.context.annotation.Configuration;
++import org.springframework.web.reactive.config.ResourceHandlerRegistry;
++import org.springframework.web.reactive.config.WebFluxConfigurer;
++
++import java.nio.file.Paths;
++
++@Configuration
++public class WebConfig implements WebFluxConfigurer {
++    @Override
++    public void addResourceHandlers(ResourceHandlerRegistry registry) {
++        String logosPath = Paths.get("storage", "logos").toAbsolutePath().toUri().toString();
++        registry.addResourceHandler("/api/public/logos/**")
++                .addResourceLocations(logosPath);
++    }
++}
+diff --git a/main/src/main/java/com/mutex/project/dto/LlmOptionPublic.java b/main/src/main/java/com/mutex/project/dto/LlmOptionPublic.java
+new file mode 100644
+index 0000000..fb6dd8b
+--- /dev/null
++++ b/main/src/main/java/com/mutex/project/dto/LlmOptionPublic.java
+@@ -0,0 +1,8 @@
++package com.mutex.project.dto;
++
++public record LlmOptionPublic(
++        String id,
++        String provider,
++        String model
++) {
++}
+diff --git a/main/src/main/java/com/mutex/project/dto/ProjectResponse.java b/main/src/main/java/com/mutex/project/dto/ProjectResponse.java
+index 71ef132..89d093c 100644
+--- a/main/src/main/java/com/mutex/project/dto/ProjectResponse.java
++++ b/main/src/main/java/com/mutex/project/dto/ProjectResponse.java
+@@ -15,6 +15,7 @@ public record ProjectResponse(
+         long elapsedSeconds,
+         LocalDateTime createdAt,
+         LocalDateTime updatedAt,
+-        LocalDateTime submittedAt
++        LocalDateTime submittedAt,
++        java.util.List<LlmOptionPublic> llmOptions
+ ) {
+ }
+diff --git a/main/src/main/java/com/mutex/project/model/LlmOption.java b/main/src/main/java/com/mutex/project/model/LlmOption.java
+new file mode 100644
+index 0000000..83f6b67
+--- /dev/null
++++ b/main/src/main/java/com/mutex/project/model/LlmOption.java
+@@ -0,0 +1,25 @@
++package com.mutex.project.model;
++
++import com.fasterxml.jackson.annotation.JsonProperty;
++import lombok.AllArgsConstructor;
++import lombok.Builder;
++import lombok.Data;
++import lombok.NoArgsConstructor;
++
++@Data
++@Builder
++@NoArgsConstructor
++@AllArgsConstructor
++public class LlmOption {
++    private String id;
++    private String provider; // OPENAI, GEMINI, CLAUDE
++    private String model;
++    
++    @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
++    private String apiKey;
++    
++    private Double temperature;
++    private String systemPrompt;
++    private String skillS3Key;
++    private String mcpConfig;
++}
+diff --git a/main/src/main/java/com/mutex/project/model/Project.java b/main/src/main/java/com/mutex/project/model/Project.java
+index b5f2a2c..f8ee6db 100644
+--- a/main/src/main/java/com/mutex/project/model/Project.java
++++ b/main/src/main/java/com/mutex/project/model/Project.java
+@@ -27,6 +27,9 @@ public class Project {
+     private boolean isPublic = true; // true for Admin templates, false for Recruiter projects
+     private String ownerId; // null for Admin, recruiterId for Recruiters
+ 
++    @Builder.Default
++    private String indexingStatus = "NONE";
++
+     // Core details
+     private String name;
+     private String description;
+@@ -42,6 +45,9 @@ public class Project {
+     @Builder.Default
+     private String dockerFilePath = "Dockerfile"; // Path to Dockerfile within the zip
+     private int estimatedMinutes;
++    
++    // LLM Configurations
++    private List<LlmOption> llmOptions;
+ 
+     // Metadata
+     @Builder.Default
+diff --git a/main/src/main/java/com/mutex/project/model/ProjectSession.java b/main/src/main/java/com/mutex/project/model/ProjectSession.java
+index f4f1e74..375b12e 100644
+--- a/main/src/main/java/com/mutex/project/model/ProjectSession.java
++++ b/main/src/main/java/com/mutex/project/model/ProjectSession.java
+@@ -31,6 +31,9 @@ public class ProjectSession {
+     private String dockerFilePath = "Dockerfile";
+     @Builder.Default
+     private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED
++    
++    private java.util.List<LlmOption> llmOptions;
++    
+     @Builder.Default
+     private long elapsedSeconds = 0; // timer
+     @Builder.Default
+diff --git a/main/src/main/java/com/mutex/project/service/ProjectGeneratorService.java b/main/src/main/java/com/mutex/project/service/ProjectGeneratorService.java
+index cba2626..0d96078 100644
+--- a/main/src/main/java/com/mutex/project/service/ProjectGeneratorService.java
++++ b/main/src/main/java/com/mutex/project/service/ProjectGeneratorService.java
+@@ -29,24 +29,18 @@ public class ProjectGeneratorService {
+     private final String STORAGE_DIR = "storage";
+     private final String PROJECTS_DIR = "projects";
+ 
+-    @Value("${ai.openai.api-key:}")
+-    private String openAiApiKey;
+-
+-    @Value("${ai.openai.base-url:https://api.openai.com/v1}")
+-    private String openAiBaseUrl;
+-
+-    @Value("${ai.openai.default-model:gpt-4o}")
+-    private String defaultModel;
+-
+-    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId) {
++    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId, String openAiApiKey, String model) {
+         if (openAiApiKey == null || openAiApiKey.isEmpty()) {
+             return Mono.error(ApiException.badRequest("OpenAI API key not configured"));
+         }
++        if (model == null || model.isEmpty()) {
++            return Mono.error(ApiException.badRequest("OpenAI model not configured for generation"));
++        }
+ 
+         String systemPrompt = buildGenerationSystemPrompt();
+         String userPrompt = buildGenerationUserPrompt(description, dockerImage, difficulty, category, language);
+ 
+-        return callOpenAI(systemPrompt, userPrompt)
++        return callOpenAI(systemPrompt, userPrompt, openAiApiKey, model)
+                 .flatMap(aiResponse -> parseAndSaveProject(aiResponse, dockerImage, difficulty, category, language, isPublic, ownerId));
+     }
+ 
+@@ -89,9 +83,8 @@ public class ProjectGeneratorService {
+     }
+ 
+     @SuppressWarnings("unchecked")
+-    private Mono<String> callOpenAI(String systemPrompt, String userPrompt) {
++    private Mono<String> callOpenAI(String systemPrompt, String userPrompt, String openAiApiKey, String model) {
+         WebClient client = WebClient.builder()
+-                .baseUrl(openAiBaseUrl)
+                 .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + openAiApiKey)
+                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                 .build();
+@@ -101,14 +94,14 @@ public class ProjectGeneratorService {
+                 Map.of("role", "user", "content", userPrompt)
+         );
+         Map<String, Object> requestBody = Map.of(
+-                "model", defaultModel,
++                "model", model,
+                 "messages", messages,
+                 "max_tokens", 4096,
+                 "temperature", 0.7
+         );
+ 
+         return client.post()
+-                .uri("/chat/completions")
++                .uri("https://api.openai.com/v1/chat/completions")
+                 .bodyValue(requestBody)
+                 .retrieve()
+                 .bodyToMono(Map.class)
+@@ -204,3 +197,4 @@ public class ProjectGeneratorService {
+         }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+     }
+ }
++
+diff --git a/main/src/main/java/com/mutex/project/service/ProjectService.java b/main/src/main/java/com/mutex/project/service/ProjectService.java
+index d845ad5..912ce82 100644
+--- a/main/src/main/java/com/mutex/project/service/ProjectService.java
++++ b/main/src/main/java/com/mutex/project/service/ProjectService.java
+@@ -177,6 +177,7 @@ public class ProjectService {
+     public Mono<Void> shareProject(String projectId, ShareProjectRequest request, String recruiterId) {
+         return getProjectById(projectId, false, recruiterId)
+                 .flatMap(project -> {
++                    if (!"COMPLETED".equals(project.getIndexingStatus())) { throw com.mutex.common.exception.ApiException.badRequest("Cannot share or publish project while indexing is incomplete."); }
+                     project.setStatus("ACTIVE");
+                     return projectRepository.save(project)
+                             .thenMany(Flux.fromIterable(request.emails())
+diff --git a/main/src/main/java/com/mutex/project/service/ProjectSessionService.java b/main/src/main/java/com/mutex/project/service/ProjectSessionService.java
+index fde48b5..9d9431d 100644
+--- a/main/src/main/java/com/mutex/project/service/ProjectSessionService.java
++++ b/main/src/main/java/com/mutex/project/service/ProjectSessionService.java
+@@ -43,6 +43,7 @@ public class ProjectSessionService {
+                                 .projectS3Key(template.getProjectS3Key())
+                                 .testCases(template.getTestCases())
+                                 .dockerFilePath(template.getDockerFilePath())
++                                .llmOptions(template.getLlmOptions())
+                                 .status("ACTIVE")
+                                 .elapsedSeconds(0)
+                                 .createdAt(LocalDateTime.now())
+@@ -183,12 +184,19 @@ public class ProjectSessionService {
+     }
+ 
+     private ProjectResponse toResponse(ProjectSession session) {
++        java.util.List<com.mutex.project.dto.LlmOptionPublic> publicOptions = null;
++        if (session.getLlmOptions() != null) {
++            publicOptions = session.getLlmOptions().stream()
++                .map(opt -> new com.mutex.project.dto.LlmOptionPublic(opt.getId(), opt.getProvider(), opt.getModel()))
++                .toList();
++        }
++        
+         return new ProjectResponse(
+                 session.getId(), session.getUserId(), session.getUserRole(),
+                 session.getProjectId(), session.getName(), session.getDescription(),
+                 session.getProjectS3Key(), session.getDockerFilePath(),
+                 session.getStatus(), session.getElapsedSeconds(), session.getCreatedAt(),
+-                session.getUpdatedAt(), session.getSubmittedAt()
++                session.getUpdatedAt(), session.getSubmittedAt(), publicOptions
+         );
+     }
+ }
+diff --git a/main/src/main/java/com/mutex/recruiter/controller/RecruiterController.java b/main/src/main/java/com/mutex/recruiter/controller/RecruiterController.java
+index a2fd568..a3cc562 100644
+--- a/main/src/main/java/com/mutex/recruiter/controller/RecruiterController.java
++++ b/main/src/main/java/com/mutex/recruiter/controller/RecruiterController.java
+@@ -4,6 +4,7 @@ import com.mutex.common.dto.ApiResponse;
+ import com.mutex.project.model.Project;
+ import com.mutex.project.service.ProjectGeneratorService;
+ import com.mutex.project.service.ProjectService;
++import com.mutex.ai.service.CodeIndexingService;
+ import com.mutex.recruiter.dto.CreateRecruiterProjectRequest;
+ import com.mutex.recruiter.dto.LLMSettingsRequest;
+ import com.mutex.recruiter.dto.RecordingChunkRequest;
+@@ -33,6 +34,7 @@ import java.util.Map;
+ @Tag(name = "Recruiter Dashboard", description = "Endpoints for recruiters to manage coding challenges")
+ public class RecruiterController {
+ 
++    private final com.mutex.ai.service.LlmModelFetchService llmModelFetchService;
+     private final ProjectService projectService;
+     private final ProjectGeneratorService projectGeneratorService;
+     private final ScreenRecordingService screenRecordingService;
+@@ -42,6 +44,13 @@ public class RecruiterController {
+     private final com.mutex.project.repository.ProjectSessionRepository projectSessionRepository;
+     private final com.mutex.terminal.repository.TerminalSessionRepository terminalSessionRepository;
+ 
++    @PostMapping("/llm/models/fetch")
++    @Operation(summary = "Fetch available models from LLM provider")
++    public Mono<ApiResponse<List<com.mutex.recruiter.dto.LlmModelDto>>> fetchModels(@RequestBody com.mutex.recruiter.dto.FetchModelsRequest request) {
++        return llmModelFetchService.fetchModels(request.getProvider(), request.getApiKey(), request.getEndpoint())
++                .map(ApiResponse::success);
++    }
++
+     @PostMapping("/projects/generate")
+     @Operation(summary = "Generate a project using AI based on description")
+     public Mono<ApiResponse<Project>> generateProject(
+@@ -52,8 +61,10 @@ public class RecruiterController {
+         String difficulty = request.get("difficulty");
+         String category = request.get("category");
+         String language = request.get("language");
++        String apiKey = request.get("apiKey");
++        String model = request.get("model");
+         // isPublic = false, ownerId = authentication.getName() for Recruiters
+-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName())
++        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName(), apiKey, model)
+                 .map(ApiResponse::success);
+     }
+ 
+@@ -100,9 +111,10 @@ public class RecruiterController {
+             @PathVariable String projectId,
+             @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
+             Authentication authentication) {
+-        return localStorageService.saveProjectZip(projectId, file)
+-                .flatMap(key ->
+-                        projectService.getProjectById(projectId, false, authentication.getName())
++        return projectService.getProjectById(projectId, false, authentication.getName())
++                .flatMap(project -> localStorageService.saveProjectZip(projectId, file)
++                        .flatMap(key ->
++                                projectService.getProjectById(projectId, false, authentication.getName())
+                                 .flatMap(existing -> {
+                                     existing.setProjectS3Key(key);
+                                     return projectService.saveProject(existing);
+@@ -122,7 +134,7 @@ public class RecruiterController {
+                                                 .collectList()
+                                 )
+                                 .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
+-                );
++                ));
+     }
+ 
+     @PutMapping("/projects/{projectId}/files")
+@@ -371,3 +383,4 @@ public class RecruiterController {
+                 .thenReturn(ApiResponse.successMessage("Project and all associated data deleted"));
+     }
+ }
++
+diff --git a/main/src/main/java/com/mutex/recruiter/dto/FetchModelsRequest.java b/main/src/main/java/com/mutex/recruiter/dto/FetchModelsRequest.java
+new file mode 100644
+index 0000000..e669b70
+--- /dev/null
++++ b/main/src/main/java/com/mutex/recruiter/dto/FetchModelsRequest.java
+@@ -0,0 +1,10 @@
++package com.mutex.recruiter.dto;
++
++import lombok.Data;
++
++@Data
++public class FetchModelsRequest {
++    private String provider;
++    private String apiKey;
++    private String endpoint;
++}
+diff --git a/main/src/main/java/com/mutex/recruiter/dto/LlmModelDto.java b/main/src/main/java/com/mutex/recruiter/dto/LlmModelDto.java
+new file mode 100644
+index 0000000..d860bc8
+--- /dev/null
++++ b/main/src/main/java/com/mutex/recruiter/dto/LlmModelDto.java
+@@ -0,0 +1,15 @@
++package com.mutex.recruiter.dto;
++
++import lombok.AllArgsConstructor;
++import lombok.Builder;
++import lombok.Data;
++import lombok.NoArgsConstructor;
++
++@Data
++@Builder
++@NoArgsConstructor
++@AllArgsConstructor
++public class LlmModelDto {
++    private String id;
++    private Integer maxTokens;
++}
+diff --git a/main/src/main/java/com/mutex/tenant/controller/TenantAdminController.java b/main/src/main/java/com/mutex/tenant/controller/TenantAdminController.java
+new file mode 100644
+index 0000000..59e0b75
+--- /dev/null
++++ b/main/src/main/java/com/mutex/tenant/controller/TenantAdminController.java
+@@ -0,0 +1,127 @@
++package com.mutex.tenant.controller;
++
++import com.mutex.auth.model.RecruiterUser;
++import com.mutex.auth.model.TenantUser;
++import com.mutex.auth.model.UserRole;
++import com.mutex.auth.repository.RecruiterUserRepository;
++import com.mutex.auth.repository.TenantUserRepository;
++import com.mutex.auth.service.JwtService;
++import com.mutex.auth.service.OtpService;
++import com.mutex.common.dto.ApiResponse;
++import com.mutex.common.exception.ApiException;
++import lombok.RequiredArgsConstructor;
++import lombok.extern.slf4j.Slf4j;
++import org.springframework.http.HttpStatus;
++import org.springframework.security.core.Authentication;
++import org.springframework.security.crypto.password.PasswordEncoder;
++import org.springframework.web.bind.annotation.*;
++import reactor.core.publisher.Flux;
++import reactor.core.publisher.Mono;
++
++import java.time.LocalDateTime;
++import java.util.UUID;
++
++@RestController
++@RequestMapping("/api/tenant-admin")
++@RequiredArgsConstructor
++@Slf4j
++public class TenantAdminController {
++
++    private final TenantUserRepository tenantUserRepository;
++    private final RecruiterUserRepository recruiterUserRepository;
++    private final PasswordEncoder passwordEncoder;
++    private final JwtService jwtService;
++    private final OtpService otpService;
++
++    @GetMapping("/me")
++    public Mono<ApiResponse<TenantUser>> getProfile(Authentication auth) {
++        return tenantUserRepository.findById(auth.getName())
++                .switchIfEmpty(Mono.error(ApiException.notFound("Tenant Admin not found")))
++                .map(user -> {
++                    user.setPasswordHash(null);
++                    return ApiResponse.success("ok", user);
++                });
++    }
++
++    @GetMapping("/recruiters")
++    public Flux<RecruiterUser> listRecruiters(Authentication auth) {
++        return recruiterUserRepository.findByTenantId(auth.getName())
++                .map(r -> {
++                    r.setPasswordHash(null);
++                    return r;
++                });
++    }
++
++    @PostMapping("/recruiters")
++    @ResponseStatus(HttpStatus.CREATED)
++    public Mono<ApiResponse<RecruiterUser>> createRecruiter(
++            @RequestBody CreateRecruiterRequest req,
++            Authentication auth) {
++        return tenantUserRepository.findById(auth.getName())
++                .switchIfEmpty(Mono.error(ApiException.unauthorized("Not a tenant admin")))
++                .flatMap(tenant -> 
++                        recruiterUserRepository.existsByCompanyEmail(req.companyEmail())
++                                .flatMap(exists -> {
++                                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
++                                    RecruiterUser r = RecruiterUser.builder()
++                                            .id(UUID.randomUUID().toString())
++                                            .name(req.name())
++                                            .companyEmail(req.companyEmail())
++                                            .passwordHash(passwordEncoder.encode(req.password()))
++                                            .companyName(tenant.getCompanyName())
++                                            .tenantId(tenant.getId())
++                                            .role(UserRole.RECRUITER)
++                                            .emailVerified(true) // For now, assuming tenant verified them
++                                            .createdAt(LocalDateTime.now())
++                                            .updatedAt(LocalDateTime.now())
++                                            .build();
++                                    return recruiterUserRepository.save(r);
++                                })
++                )
++                .map(saved -> {
++                    saved.setPasswordHash(null);
++                    return ApiResponse.success("Recruiter created", saved);
++                });
++    }
++
++    @DeleteMapping("/recruiters/{id}")
++    public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id, Authentication auth) {
++        return recruiterUserRepository.findById(id)
++                .flatMap(r -> {
++                    if (!auth.getName().equals(r.getTenantId())) {
++                        return Mono.error(ApiException.forbidden("Not your recruiter"));
++                    }
++                    r.setActive(0);
++                    r.setCompanyEmail(r.getCompanyEmail() + "_deleted_" + System.currentTimeMillis());
++                    return recruiterUserRepository.save(r);
++                })
++                .thenReturn(ApiResponse.success("Recruiter removed", null));
++    }
++
++    // Onboarding endpoints
++    @PostMapping("/public/onboard")
++    public Mono<ApiResponse<String>> onboard(@RequestBody OnboardRequest req) {
++        if (!jwtService.isValid(req.token())) {
++            return Mono.error(ApiException.badRequest("Invalid or expired token"));
++        }
++        
++        String userId = jwtService.getUserId(req.token());
++        String role = jwtService.getRole(req.token());
++        
++        if (!"ONBOARDING".equals(role)) {
++            return Mono.error(ApiException.badRequest("Invalid token purpose"));
++        }
++
++        return tenantUserRepository.findById(userId)
++                .switchIfEmpty(Mono.error(ApiException.badRequest("User not found")))
++                .flatMap(user -> {
++                    user.setPasswordHash(passwordEncoder.encode(req.password()));
++                    user.setEmailVerified(true);
++                    return tenantUserRepository.save(user);
++                })
++                .map(saved -> ApiResponse.success("Password set successfully. You can now login.", "ok"));
++    }
++
++    public record CreateRecruiterRequest(String name, String companyEmail, String password) {}
++    public record OnboardRequest(String token, String password) {}
++}
+diff --git a/main/src/main/java/com/mutex/terminal/controller/PreviewProxyController.java b/main/src/main/java/com/mutex/terminal/controller/PreviewProxyController.java
+new file mode 100644
+index 0000000..9ebd86c
+--- /dev/null
++++ b/main/src/main/java/com/mutex/terminal/controller/PreviewProxyController.java
+@@ -0,0 +1,73 @@
++package com.mutex.terminal.controller;
++
++import com.mutex.terminal.repository.TerminalSessionRepository;
++import com.mutex.terminal.service.DockerTerminalService;
++import lombok.RequiredArgsConstructor;
++import lombok.extern.slf4j.Slf4j;
++import org.springframework.core.io.buffer.DataBuffer;
++import org.springframework.http.HttpMethod;
++import org.springframework.http.server.reactive.ServerHttpRequest;
++import org.springframework.http.server.reactive.ServerHttpResponse;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RestController;
++import org.springframework.web.reactive.function.client.WebClient;
++import reactor.core.publisher.Mono;
++
++import java.net.URI;
++
++@RestController
++@RequestMapping("/api/preview")
++@RequiredArgsConstructor
++@Slf4j
++public class PreviewProxyController {
++
++    private final DockerTerminalService dockerTerminalService;
++    private final TerminalSessionRepository terminalSessionRepository;
++    private final WebClient webClient = WebClient.builder().build();
++
++    @RequestMapping("/{sessionId}/{port}/**")
++    public Mono<Void> proxyRequest(
++            @PathVariable String sessionId,
++            @PathVariable int port,
++            ServerHttpRequest request,
++            ServerHttpResponse response) {
++        
++        return org.springframework.security.core.context.ReactiveSecurityContextHolder.getContext()
++                .map(ctx -> ctx.getAuthentication().getName())
++                .flatMap(username -> terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
++                        .switchIfEmpty(Mono.error(new RuntimeException("Terminal session not found or not running")))
++                        // Ensure only the owner or a recruiter can access this session proxy
++                        // For a real production app, you'd check roles or ownership here.
++                        .flatMap(session -> dockerTerminalService.getMappedHostPort(session.getContainerId(), port))
++                )
++                .flatMap(hostPort -> {
++                    String path = request.getURI().getPath().replaceFirst("/api/preview/" + sessionId + "/" + port, "");
++                    if (path.isEmpty()) path = "/";
++                    String query = request.getURI().getQuery() != null ? "?" + request.getURI().getQuery() : "";
++                    
++                    String targetUrl = "http://localhost:" + hostPort + path + query;
++                    
++                    return webClient.method(request.getMethod() != null ? request.getMethod() : HttpMethod.GET)
++                            .uri(URI.create(targetUrl))
++                            .headers(headers -> {
++                                headers.putAll(request.getHeaders());
++                                headers.remove("Host");
++                            })
++                            .body(request.getBody(), DataBuffer.class)
++                            .exchangeToMono(clientResponse -> {
++                                response.setStatusCode(clientResponse.statusCode());
++                                response.getHeaders().putAll(clientResponse.headers().asHttpHeaders());
++                                // Ensure iframe embedding is allowed
++                                response.getHeaders().remove("X-Frame-Options");
++                                response.getHeaders().remove("Content-Security-Policy");
++                                return response.writeWith(clientResponse.bodyToFlux(DataBuffer.class));
++                            });
++                })
++                .onErrorResume(e -> {
++                    log.error("Proxy error: {}", e.getMessage());
++                    response.setStatusCode(org.springframework.http.HttpStatus.BAD_GATEWAY);
++                    return response.setComplete();
++                });
++    }
++}
+diff --git a/main/src/main/java/com/mutex/terminal/controller/TerminalController.java b/main/src/main/java/com/mutex/terminal/controller/TerminalController.java
+new file mode 100644
+index 0000000..f6f5a40
+--- /dev/null
++++ b/main/src/main/java/com/mutex/terminal/controller/TerminalController.java
+@@ -0,0 +1,44 @@
++package com.mutex.terminal.controller;
++
++import com.mutex.terminal.handler.TerminalWebSocketHandler;
++import lombok.RequiredArgsConstructor;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RequestParam;
++import org.springframework.web.bind.annotation.RestController;
++import org.springframework.security.access.prepost.PreAuthorize;
++import reactor.core.publisher.Mono;
++
++@RestController
++@RequestMapping("/api/terminal")
++@RequiredArgsConstructor
++@PreAuthorize("hasRole('RECRUITER')")
++public class TerminalController {
++
++    private final TerminalWebSocketHandler terminalWebSocketHandler;
++
++    @PostMapping("/{sessionId}/approve-command")
++    public Mono<ResponseEntity<Void>> approveCommand(
++            @PathVariable String sessionId,
++            @RequestParam boolean approved) {
++        
++        return Mono.fromRunnable(() -> {
++            if (approved) {
++                terminalWebSocketHandler.approveCommand(sessionId);
++            } else {
++                terminalWebSocketHandler.rejectCommand(sessionId);
++            }
++        }).thenReturn(ResponseEntity.ok().build());
++    }
++
++    @GetMapping(value = "/notifications/{projectId}", produces = org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
++    public reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<java.util.Map<String, String>>> getNotifications(@PathVariable String projectId) {
++        return terminalWebSocketHandler.subscribeToRecruiterNotifications(projectId)
++                .map(data -> org.springframework.http.codec.ServerSentEvent.<java.util.Map<String, String>>builder()
++                        .data(data)
++                        .build());
++    }
++}
+diff --git a/main/src/main/java/com/mutex/terminal/handler/TerminalWebSocketHandler.java b/main/src/main/java/com/mutex/terminal/handler/TerminalWebSocketHandler.java
+index 08a951b..779d4b0 100644
+--- a/main/src/main/java/com/mutex/terminal/handler/TerminalWebSocketHandler.java
++++ b/main/src/main/java/com/mutex/terminal/handler/TerminalWebSocketHandler.java
+@@ -43,6 +43,24 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
+     private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
+     private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
+     private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
++    
++    // Command interception state
++    private final Map<String, StringBuilder> lineBuffers = new ConcurrentHashMap<>();
++    private final Map<String, Boolean> pendingApproval = new ConcurrentHashMap<>();
++    
++    // Recruiter approval sinks
++    private final Map<String, Sinks.Many<Map<String, String>>> recruiterNotificationSinks = new ConcurrentHashMap<>();
++
++    private static final List<String> SAFE_COMMANDS = List.of(
++            "npm", "node", "ls", "cat", "cd", "pwd", "echo", "clear", 
++            "mkdir", "touch", "rm", "mv", "cp", "git", "yarn", "pnpm", "npx"
++    );
++
++    private boolean isSafeCommand(String cmd) {
++        if (cmd == null || cmd.trim().isEmpty()) return true;
++        String firstWord = cmd.trim().split("\\s+")[0];
++        return SAFE_COMMANDS.contains(firstWord);
++    }
+ 
+     public void broadcastToProject(String sessionId, String message) {
+         List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
+@@ -54,6 +72,43 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
+         }
+     }
+ 
++    public void approveCommand(String sessionId) {
++        pendingApproval.put(sessionId, false);
++        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
++        for (String wsSessionId : sessions) {
++            PipedOutputStream out = inputStreams.get(wsSessionId);
++            if (out != null) {
++                try {
++                    out.write("\r".getBytes(StandardCharsets.UTF_8));
++                    out.flush();
++                } catch (IOException ignored) {}
++            }
++            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
++            if (sink != null) sink.tryEmitNext("\r\n\u001b[32mCommand Approved.\u001b[0m\r\n");
++        }
++    }
++
++    public void rejectCommand(String sessionId) {
++        pendingApproval.put(sessionId, false);
++        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
++        for (String wsSessionId : sessions) {
++            PipedOutputStream out = inputStreams.get(wsSessionId);
++            if (out != null) {
++                try {
++                    out.write(3); // Ctrl+C
++                    out.flush();
++                } catch (IOException ignored) {}
++            }
++            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
++            if (sink != null) sink.tryEmitNext("\r\n\u001b[31mCommand Rejected by Recruiter.\u001b[0m\r\n");
++        }
++    }
++
++    public Flux<Map<String, String>> subscribeToRecruiterNotifications(String projectId) {
++        Sinks.Many<Map<String, String>> sink = recruiterNotificationSinks.computeIfAbsent(projectId, k -> Sinks.many().multicast().onBackpressureBuffer());
++        return sink.asFlux();
++    }
++
+     @Override
+     public Mono<Void> handle(WebSocketSession session) {
+         String wsSessionId = session.getId();
+@@ -210,7 +265,43 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
+                     PipedOutputStream out = inputStreams.get(wsSessionId);
+                     if (out != null) {
+                         try {
+-                            out.write(command.getBytes(StandardCharsets.UTF_8));
++                            StringBuilder buffer = lineBuffers.computeIfAbsent(wsSessionId, k -> new StringBuilder());
++                            
++                            // If currently pending approval, block all typing
++                            if (pendingApproval.getOrDefault(sessionId, false)) {
++                                return Mono.empty();
++                            }
++
++                            for (char c : command.toCharArray()) {
++                                if (c == '\r') {
++                                    String fullCmd = buffer.toString().trim();
++                                    if (!isSafeCommand(fullCmd)) {
++                                        pendingApproval.put(sessionId, true);
++                                        outputSink.tryEmitNext("\r\n\u001b[33mCommand '" + fullCmd + "' pending recruiter approval...\u001b[0m\r\n");
++                                        
++                                        // Notify recruiter
++                                        Sinks.Many<Map<String, String>> recruiterSink = recruiterNotificationSinks.get(sessionId);
++                                        if (recruiterSink != null) {
++                                            recruiterSink.tryEmitNext(Map.of(
++                                                "type", "COMMAND_APPROVAL",
++                                                "command", fullCmd,
++                                                "sessionId", sessionId
++                                            ));
++                                        }
++                                        buffer.setLength(0);
++                                        continue; // Do NOT write \r to out
++                                    } else {
++                                        buffer.setLength(0);
++                                    }
++                                } else if (c == 127 || c == '\b') { // Backspace
++                                    if (buffer.length() > 0) buffer.setLength(buffer.length() - 1);
++                                } else if (c == 3) { // Ctrl+C
++                                    buffer.setLength(0);
++                                } else {
++                                    buffer.append(c);
++                                }
++                                out.write(c);
++                            }
+                             out.flush();
+                             dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
+                         } catch (IOException e) {
+diff --git a/main/src/main/java/com/mutex/terminal/service/DockerTerminalService.java b/main/src/main/java/com/mutex/terminal/service/DockerTerminalService.java
+index 2dbbec0..e364a84 100644
+--- a/main/src/main/java/com/mutex/terminal/service/DockerTerminalService.java
++++ b/main/src/main/java/com/mutex/terminal/service/DockerTerminalService.java
+@@ -8,6 +8,9 @@ import com.github.dockerjava.api.command.PullImageResultCallback;
+ import com.github.dockerjava.api.exception.NotFoundException;
+ import com.github.dockerjava.api.model.Frame;
+ import com.github.dockerjava.api.model.HostConfig;
++import com.github.dockerjava.api.model.ExposedPort;
++import com.github.dockerjava.api.model.Ports.Binding;
++import com.github.dockerjava.api.model.PortBinding;
+ import com.mutex.config.LocalStorageService;
+ import com.mutex.project.model.ProjectFile;
+ import com.mutex.terminal.model.TerminalSession;
+@@ -88,7 +91,7 @@ public class DockerTerminalService {
+                         }
+                     }
+ 
+-                    // Create container with resource limits
++                    // Create container with resource limits and expose common web ports to random host ports
+                     CreateContainerResponse container = dockerClient.createContainerCmd(image)
+                             .withName(containerName)
+                             .withTty(true)
+@@ -97,11 +100,18 @@ public class DockerTerminalService {
+                             .withAttachStdout(true)
+                             .withAttachStderr(true)
+                             .withWorkingDir("/workspace")
++                            .withExposedPorts(ExposedPort.tcp(3000), ExposedPort.tcp(5173), ExposedPort.tcp(8080), ExposedPort.tcp(4200))
+                             .withHostConfig(HostConfig.newHostConfig()
+                                     .withMemory((long) memoryMb * 1024 * 1024)
+                                     .withCpuQuota(cpuQuota)
+-                                    .withNetworkMode("none")
+-                                    .withAutoRemove(false))
++                                    .withNetworkMode("bridge")
++                                    .withAutoRemove(false)
++                                    .withPortBindings(
++                                            new PortBinding(Binding.empty(), ExposedPort.tcp(3000)),
++                                            new PortBinding(Binding.empty(), ExposedPort.tcp(5173)),
++                                            new PortBinding(Binding.empty(), ExposedPort.tcp(8080)),
++                                            new PortBinding(Binding.empty(), ExposedPort.tcp(4200))
++                                    ))
+                             .exec();
+ 
+                     String containerId = container.getId();
+@@ -453,4 +463,16 @@ public class DockerTerminalService {
+             }
+         }).subscribeOn(Schedulers.boundedElastic()).then();
+     }
++
++    public Mono<Integer> getMappedHostPort(String containerId, int containerPort) {
++        return Mono.fromCallable(() -> {
++            var inspect = dockerClient.inspectContainerCmd(containerId).exec();
++            var bindings = inspect.getNetworkSettings().getPorts().getBindings();
++            var portBinding = bindings.get(new ExposedPort(containerPort, com.github.dockerjava.api.model.InternetProtocol.TCP));
++            if (portBinding != null && portBinding.length > 0) {
++                return Integer.parseInt(portBinding[0].getHostPortSpec());
++            }
++            throw new RuntimeException("Port " + containerPort + " is not mapped.");
++        }).subscribeOn(Schedulers.boundedElastic());
++    }
+ }
+diff --git a/main/src/main/resources/application.properties b/main/src/main/resources/application.properties
+index 0a9a4d9..0ad3374 100644
+--- a/main/src/main/resources/application.properties
++++ b/main/src/main/resources/application.properties
+@@ -36,9 +36,8 @@ jwt.secret=${JWT_SECRET:your-very-long-secret-key-for-mutex-platform-2024-must-b
+ jwt.expiration=${JWT_EXPIRATION_MS:86400000}
+ 
+ ai.openai.api-key=${OPENAI_API_KEY:}
+-ai.openai.base-url=https://api.openai.com/v1
+-ai.openai.default-model=gpt-4o
+-ai.openai.embedding-model=text-embedding-3-small
++ai.openai.base-url=${OPENAI_BASE_URL:https://api.openai.com/v1}
++ai.openai.embedding-model=${OPENAI_EMBEDDING_MODEL:text-embedding-3-small}
+ 
+ docker.host=${DOCKER_HOST:unix:///var/run/docker.sock}
+ docker.container.memory-mb=512
