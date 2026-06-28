@@ -37,11 +37,12 @@ public class JwtAuthFilter implements WebFilter {
         String token = authHeader.substring(7);
         if (!jwtService.isValid(token)) {
             log.warn("Invalid JWT token received");
-            return chain.filter(exchange);
+            exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+            return exchange.getResponse().setComplete();
         }
 ```
 * `substring(7)`: Removes "Bearer " to get the raw token string.
-* `jwtService.isValid()`: Validates the token cryptographically. If invalid, logs a warning and proceeds unauthenticated.
+* `jwtService.isValid()`: Validates the token cryptographically. If invalid, logs a warning, sets the HTTP response status code to `401 Unauthorized` (HTTP 401), and completes the exchange to abort the request.
 
 ```java
         try {
@@ -594,7 +595,109 @@ public class AuthController {
 ```
 * Receives a POST to `/signup/practice`. `@Valid` ensures the payload passes DTO constraints. Wraps the result in an `ApiResponse`.
 
-*(This pattern repeats for all other endpoints: `loginPractice`, `loginRecruiter`, `loginTenantAdmin`, `verifyEmail`, `resendOtp`, `sendCandidateOtp`, `loginCandidate`)*
+```java
+    @PostMapping("/login/tenant-admin")
+    @Operation(summary = "Login as tenant admin")
+    public Mono<ApiResponse<LoginResponse>> loginTenantAdmin(@Valid @RequestBody LoginRequest request) {
+        return authService.loginTenantAdmin(request)
+                .map(resp -> ApiResponse.success("Login successful", resp));
+    }
+```
+* `@PostMapping("/login/tenant-admin")`: Maps HTTP POST requests on `/api/auth/login/tenant-admin` to this handler.
+* `@Operation(summary = "Login as tenant admin")`: OpenAPI swagger specification description.
+* `loginTenantAdmin(@Valid @RequestBody LoginRequest request)`: Authenticates tenant admin credentials, triggering validation on the request body.
+* `authService.loginTenantAdmin(request)`: Triggers AuthService logic to verify credentials and generate a JWT session token.
+* `map(resp -> ApiResponse.success(...))`: Wraps the successful `LoginResponse` object into a standardized API success envelope.
+
+```java
+    @PostMapping("/login/practice")
+    @Operation(summary = "Login as practice user")
+    public Mono<ApiResponse<LoginResponse>> loginPractice(@Valid @RequestBody LoginRequest request) {
+        return authService.loginPractice(request)
+                .map(resp -> ApiResponse.success("Login successful", resp));
+    }
+```
+* `@PostMapping("/login/practice")`: Maps HTTP POST requests on `/api/auth/login/practice` to this handler.
+* `loginPractice(@Valid @RequestBody LoginRequest request)`: Receives credentials for developer/practice accounts.
+* `authService.loginPractice(request)`: Invokes AuthService practice authentication flow.
+* `map(...)`: Wraps resulting user session info and JWT token into a successful `ApiResponse`.
+
+```java
+    @PostMapping("/login/recruiter")
+    @Operation(summary = "Login as recruiter user")
+    public Mono<ApiResponse<LoginResponse>> loginRecruiter(@Valid @RequestBody LoginRequest request) {
+        return authService.loginRecruiter(request)
+                .map(resp -> ApiResponse.success("Login successful", resp));
+    }
+```
+* `@PostMapping("/login/recruiter")`: Maps HTTP POST requests on `/api/auth/login/recruiter` to this handler.
+* `loginRecruiter(@Valid @RequestBody LoginRequest request)`: Receives recruiter credentials payload.
+* `authService.loginRecruiter(request)`: Checks credentials against recruiter collection.
+* `map(...)`: Returns the credentials envelope in a success wrapper.
+
+```java
+    @PostMapping("/verify-email")
+    @Operation(summary = "Verify email with OTP and get auth token")
+    public Mono<ApiResponse<LoginResponse>> verifyEmail(
+            @RequestParam String email,
+            @RequestParam String otp,
+            @RequestParam(defaultValue = "PRACTICE") String role) {
+        return authService.verifyEmail(email, otp, role)
+                .map(resp -> ApiResponse.success("Email verified. Welcome to Mutex!", resp));
+    }
+```
+* `@PostMapping("/verify-email")`: Maps HTTP POST requests on `/api/auth/verify-email`.
+* `@RequestParam String email, @RequestParam String otp`: Receives user email and the 6-digit OTP code as request parameters.
+* `@RequestParam(defaultValue = "PRACTICE") String role`: Identifies the target user role database collection to activate, defaulting to `PRACTICE`.
+* `authService.verifyEmail(email, otp, role)`: Verifies the OTP code's validity and marks the user's email as verified.
+* `map(...)`: Returns the session login token response indicating successful email verification.
+
+```java
+    @PostMapping("/resend-otp")
+    @Operation(summary = "Resend OTP for email verification")
+    public Mono<ApiResponse<AuthResponse>> resendOtp(
+            @RequestParam String email,
+            @RequestParam(defaultValue = "PRACTICE") String role) {
+        return authService.resendOtp(email, role)
+                .map(resp -> ApiResponse.success("OTP sent", resp));
+    }
+```
+* `@PostMapping("/resend-otp")`: Maps HTTP POST requests on `/api/auth/resend-otp`.
+* `@RequestParam String email, String role`: Receives the target email and the role associated with the account.
+* `authService.resendOtp(email, role)`: Invalidates existing OTPs and triggers OTP mail transmission.
+* `map(...)`: Returns success message indicating the verification code has been re-dispatched.
+
+```java
+    @PostMapping("/send-candidate-otp")
+    @Operation(summary = "Send OTP to candidate for a specific project")
+    public Mono<ApiResponse<AuthResponse>> sendCandidateOtp(
+            @RequestParam String email,
+            @RequestParam String projectId) {
+        return authService.sendCandidateOtp(email, projectId)
+                .map(resp -> ApiResponse.success("OTP sent", resp));
+    }
+```
+* `@PostMapping("/send-candidate-otp")`: Maps HTTP POST requests on `/api/auth/send-candidate-otp`.
+* `@RequestParam String email, String projectId`: Extracts candidate email and the specific exam/project ID.
+* `authService.sendCandidateOtp(email, projectId)`: Creates a project-scoped OTP allowing candidates to access the interview session.
+* `map(...)`: Standardizes output into a success message wrapper.
+
+```java
+    @PostMapping("/login/candidate")
+    @Operation(summary = "Login as candidate for an interview project")
+    public Mono<ApiResponse<LoginResponse>> loginCandidate(
+            @RequestParam String email,
+            @RequestParam String otp,
+            @RequestParam String projectId) {
+        return authService.loginCandidate(email, otp, projectId)
+                .map(resp -> ApiResponse.success("Login successful. Interview session started.", resp));
+    }
+```
+* `@PostMapping("/login/candidate")`: Maps HTTP POST requests on `/api/auth/login/candidate`.
+* `loginCandidate(@RequestParam String email, @RequestParam String otp, @RequestParam String projectId)`: Ingests candidate verification parameters.
+* `authService.loginCandidate(email, otp, projectId)`: Matches the code against the project-access token logic, initializing their workspace context.
+* `map(...)`: Emits a `LoginResponse` containing a temporary CANDIDATE-level JWT session key.
+
 
 ```java
     @GetMapping("/me")
@@ -618,7 +721,7 @@ public class AuthController {
 
 ### Models (Database Entities)
 *   **`PracticeUser.java`**: Fields: `id`, `name`, `email`, `passwordHash`, `college`, `dob`, `passoutYear`, `currentCompany`, `linkedinProfile`, `role` (Enum), `emailVerified`, `active`, `createdAt`, `updatedAt`.
-*   **`TenantUser.java`**: Fields: `id`, `name`, `email`, `passwordHash`, `phone`, `companyName`, `companyLogoS3Key`, `role` (Enum), `active`, `createdAt`, `updatedAt`.
+*   **`TenantUser.java`**: Fields: `id`, `name`, `email`, `passwordHash`, `phone`, `companyName`, `companyLogoKey`, `role` (Enum), `active`, `createdAt`, `updatedAt`.
 *   **`RecruiterUser.java`**: Fields: `id`, `name`, `companyEmail`, `passwordHash`, `tenantId`, `role` (Enum), `emailVerified`, `active`, `createdAt`, `updatedAt`.
 *   **`UserRole.java`**: Enum containing constants: `PRACTICE`, `RECRUITER`, `ADMIN`, `CANDIDATE`, `TENANT_ADMIN`.
 

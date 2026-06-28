@@ -34,26 +34,26 @@ public class DockerTerminalService {
         return Mono.fromCallable(() -> {
             String containerName = "mutex_term_" + projectId + "_" + UUID.randomUUID().toString().substring(0, 8);
             
-            List<PortBinding> portBindings = List.of(
-                    PortBinding.parse("0.0.0.0:0:3000"),
-                    PortBinding.parse("0.0.0.0:0:5173"),
-                    PortBinding.parse("0.0.0.0:0:8080"),
-                    PortBinding.parse("0.0.0.0:0:4200")
-            );
-
+            // Create container with resource limits and expose common web ports to random host ports
             CreateContainerResponse container = dockerClient.createContainerCmd(image)
                     .withName(containerName)
-                    .withNetworkMode("bridge")
-                    .withExposedPorts(List.of(
-                            new ExposedPort(3000),
-                            new ExposedPort(5173),
-                            new ExposedPort(8080),
-                            new ExposedPort(4200)
-                    ))
+                    .withTty(true)
+                    .withAttachStdin(true)
+                    .withAttachStdout(true)
+                    .withAttachStderr(true)
+                    .withWorkingDir("/workspace")
+                    .withExposedPorts(ExposedPort.tcp(3000), ExposedPort.tcp(5173), ExposedPort.tcp(8080), ExposedPort.tcp(4200))
                     .withHostConfig(HostConfig.newHostConfig()
-                            .withPortBindings(portBindings)
-                            .withMemory(512 * 1024 * 1024L) // 512MB RAM limit
-                            .withNanoCPUs(1000000000L))      // 1 CPU core limit
+                            .withMemory((long) memoryMb * 1024 * 1024)
+                            .withCpuQuota(cpuQuota)
+                            .withNetworkMode("bridge")
+                            .withAutoRemove(false)
+                            .withPortBindings(
+                                    new PortBinding(Binding.empty(), ExposedPort.tcp(3000)),
+                                    new PortBinding(Binding.empty(), ExposedPort.tcp(5173)),
+                                    new PortBinding(Binding.empty(), ExposedPort.tcp(8080)),
+                                    new PortBinding(Binding.empty(), ExposedPort.tcp(4200))
+                            ))
                     .exec();
 
             dockerClient.startContainerCmd(container.getId()).exec();
@@ -62,29 +62,29 @@ public class DockerTerminalService {
     }
 ```
 *   `createAndStartContainer(...)`: Spins up a new Docker container from the challenge image.
-*   `portBindings`: Sets dynamic host port assignments mapping host ports (`0.0.0.0:0`) to common dev server ports (`3000`, `5173`, `8080`, `4200`) in the container.
-*   `withNetworkMode("bridge")`: **Critical Networking Modification.** Switches from "none" to "bridge" mode to allow local network proxying.
-*   `withHostConfig(...)`: Places resource limits on the container (512MB memory, 1 CPU core) to prevent Denial of Service (DoS) attacks from candidate loops or processes.
+*   `withExposedPorts(...)`: Exposes common web application ports (`3000`, `5173`, `8080`, `4200`) inside the container environment.
+*   `withNetworkMode("bridge")`: **Critical Networking Modification.** Switches to "bridge" mode to allow local network proxying so candidate web servers can be reached.
+*   `withPortBindings(...)`: Binds internal container ports to random available ephemeral ports on the host.
+*   `withHostConfig(...)`: Places resource limits on the container memory and CPU quota.
 *   `subscribeOn(Schedulers.boundedElastic())`: Offloads blocking Docker API client calls to the elastic thread pool.
 
 ```java
-    public Integer getMappedHostPort(String containerId, int containerPort) {
-        try {
-            InspectContainerResponse inspect = dockerClient.inspectContainerCmd(containerId).exec();
-            Ports ports = inspect.getNetworkSettings().getPorts();
-            Ports.Binding[] bindings = ports.getBindings().get(new ExposedPort(containerPort));
-            if (bindings != null && bindings.length > 0) {
-                return Integer.parseInt(bindings[0].getHostPortSpec());
+    public Mono<Integer> getMappedHostPort(String containerId, int containerPort) {
+        return Mono.fromCallable(() -> {
+            var inspect = dockerClient.inspectContainerCmd(containerId).exec();
+            var bindings = inspect.getNetworkSettings().getPorts().getBindings();
+            var portBinding = bindings.get(new ExposedPort(containerPort, com.github.dockerjava.api.model.InternetProtocol.TCP));
+            if (portBinding != null && portBinding.length > 0) {
+                return Integer.parseInt(portBinding[0].getHostPortSpec());
             }
-        } catch (Exception e) {
-            log.error("Failed to inspect container ports for container: {}", containerId, e);
-        }
-        return null;
+            throw new RuntimeException("Port " + containerPort + " is not mapped.");
+        }).subscribeOn(Schedulers.boundedElastic());
     }
 ```
-*   `getMappedHostPort(...)`: Queries Docker to resolve the random ephemeral port assigned to a container's internal service port.
+*   `getMappedHostPort(...)`: Queries Docker to resolve the random ephemeral host port assigned to a container's internal service port.
 *   `inspectContainerCmd(...)`: Invokes Docker client container inspection.
-*   `ports.getBindings().get(...)`: Finds the host port mapped to the requested `containerPort`.
+*   `bindings.get(...)`: Finds the host port mapped to the requested TCP port.
+*   `subscribeOn(Schedulers.boundedElastic())`: Runs this blocking retrieval reactively on a bounded elastic thread pool.
 
 ```java
     public Mono<Void> stopAndRemoveContainer(String containerId) {
@@ -143,192 +143,181 @@ public class DockerTerminalService {
 
 ## 2. `TerminalWebSocketHandler.java`
 
-Handles TTY inputs, buffers typed command keys, intercepts unsafe patterns, and routes shell streams.
+Handles TTY inputs, buffers typed command keys, intercepts unsafe patterns, routes shell streams, and publishes command approval notifications to recruiters.
 
 ```java
 @Component
+@RequiredArgsConstructor
 @Slf4j
 public class TerminalWebSocketHandler implements WebSocketHandler {
     private final DockerTerminalService dockerTerminalService;
+    private final ProjectSessionRepository projectSessionRepository;
     private final TerminalSessionRepository terminalSessionRepository;
-    private final ConcurrentHashMap<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, StringBuilder> commandBuffers = new ConcurrentHashMap<>();
+    private final ProjectRepository projectRepository;
+    private final PracticeUserRepository practiceUserRepository;
+    private final RecruiterUserRepository recruiterUserRepository;
+
+    private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
+    private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
     
-    // Command interception holds
-    private final ConcurrentHashMap<String, String> pendingApproval = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> pendingRawCommand = new ConcurrentHashMap<>();
-    private final Sinks.Many<String> recruiterNotificationSink = Sinks.many().multicast().onBackpressureBuffer();
+    // Command interception state
+    private final Map<String, StringBuilder> lineBuffers = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> pendingApproval = new ConcurrentHashMap<>();
+    
+    // Recruiter approval sinks
+    private final Map<String, Sinks.Many<Map<String, String>>> recruiterNotificationSinks = new ConcurrentHashMap<>();
 
     private static final List<String> SAFE_COMMANDS = List.of(
-            "npm", "node", "ls", "cat", "cd", "pwd", "echo", "clear", "git", "gradle", "mvn"
+            "npm", "node", "ls", "cat", "cd", "pwd", "echo", "clear", 
+            "mkdir", "touch", "rm", "mv", "cp", "git", "yarn", "pnpm", "npx"
     );
 ```
-*   `TerminalWebSocketHandler`: Intercepts socket interactions for terminal sessions.
-*   `inputStreams`: Maps session IDs to the stdin stream of the running Docker shell.
-*   `commandBuffers`: Accumulates typed key sequences to reconstruct full commands before execution.
-*   `pendingApproval`: Holds command strings blocked waiting for recruiter approval.
-*   `recruiterNotificationSink`: SSE Sink emitting notification events to active recruiter dashboards.
-*   `SAFE_COMMANDS`: Whitelist of base commands that can run without interception.
+*   `TerminalWebSocketHandler`: WebFlux WebSocket handler.
+*   `lineBuffers`: Stores keystroke buffers mapped by websocket session ID to reconstruct entire commands.
+*   `pendingApproval`: Tracks blocked sessions waiting for recruiter input. Key is project session ID.
+*   `recruiterNotificationSinks`: Maps project IDs to multicast SSE Sinks to stream command authorization notifications.
+*   `SAFE_COMMANDS`: Whitelisted commands. Non-whitelisted commands (e.g., custom scripts, database runs) require recruiter approval.
 
 ```java
-    @Override
-    public Mono<Void> handle(WebSocketSession session) {
-        String query = session.getHandshakeInfo().getUri().getQuery();
-        String sessionId = parseQueryParam(query, "sessionId");
-        String userId = parseQueryParam(query, "userId");
-
-        if (sessionId == null || userId == null) {
-            return session.close(CloseStatus.BAD_DATA);
+    public void approveCommand(String sessionId) {
+        pendingApproval.put(sessionId, false);
+        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
+        for (String wsSessionId : sessions) {
+            PipedOutputStream out = inputStreams.get(wsSessionId);
+            if (out != null) {
+                try {
+                    out.write("\r".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                } catch (IOException ignored) {}
+            }
+            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
+            if (sink != null) sink.tryEmitNext("\r\n\u001b[32mCommand Approved.\u001b[0m\r\n");
         }
+    }
 
-        Sinks.Many<String> outputSink = Sinks.many().multicast().onBackpressureBuffer();
-        
-        return terminalSessionRepository.findBySessionIdAndUserId(sessionId, userId)
-                .switchIfEmpty(Mono.defer(() -> createNewTerminalSession(sessionId, userId)))
-                .flatMap(ts -> {
-                    dockerTerminalService.registerContainer(session.getId(), ts.getContainerId());
-                    return startDockerExec(ts.getContainerId(), session.getId(), outputSink);
-                })
-                .thenMany(session.send(outputSink.asFlux().map(session::textMessage)))
-                .and(handleIncomingInput(session))
-                .doFinally(sig -> {
-                    dockerTerminalService.unregisterContainer(session.getId());
-                    inputStreams.remove(session.getId());
-                    commandBuffers.remove(session.getId());
-                });
+    public void rejectCommand(String sessionId) {
+        pendingApproval.put(sessionId, false);
+        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
+        for (String wsSessionId : sessions) {
+            PipedOutputStream out = inputStreams.get(wsSessionId);
+            if (out != null) {
+                try {
+                    out.write(3); // Ctrl+C
+                    out.flush();
+                } catch (IOException ignored) {}
+            }
+            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
+            if (sink != null) sink.tryEmitNext("\r\n\u001b[31mCommand Rejected by Recruiter.\u001b[0m\r\n");
+        }
     }
 ```
-*   `handle(...)`: Connects a candidate to their container workspace.
-*   `createNewTerminalSession(...)`: Creates a new session if none is registered.
-*   `startDockerExec(...)`: Starts an interactive execution shell (`sh`) inside the container.
-*   `outputSink.asFlux()`: Pipes stdout bytes from the Docker terminal process directly to xterm.js in the browser.
-*   `handleIncomingInput(session)`: Monitors keyboard events typed by the candidate.
+*   `approveCommand(sessionId)`: Marks the command as approved and writes a return carriage `\r` to the target session stdin to execute the command, outputting a green confirmation message to the candidate's terminal screen.
+*   `rejectCommand(sessionId)`: Rejects the command and writes control character `3` (`Ctrl+C`) to terminate the current input buffer, printing a red rejection warning message.
 
 ```java
-    private Mono<Void> handleIncomingInput(WebSocketSession session) {
-        String wsSessionId = session.getId();
-        return session.receive()
+        Mono<Void> incomingMono = session.receive()
                 .map(WebSocketMessage::getPayloadAsText)
-                .flatMap(input -> {
-                    dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
-                    
+                .flatMap(command -> {
                     PipedOutputStream out = inputStreams.get(wsSessionId);
-                    StringBuilder buffer = commandBuffers.computeIfAbsent(wsSessionId, k -> new StringBuilder());
-
-                    for (char c : input.toCharArray()) {
-                        if (c == '\r' || c == '\n') {
-                            String fullCommand = buffer.toString().trim();
-                            buffer.setLength(0); // clear buffer
-
-                            if (!fullCommand.isEmpty() && !isCommandSafe(fullCommand)) {
-                                holdCommandForApproval(wsSessionId, fullCommand, out);
+                    if (out != null) {
+                        try {
+                            StringBuilder buffer = lineBuffers.computeIfAbsent(wsSessionId, k -> new StringBuilder());
+                            
+                            // If currently pending approval, block all typing
+                            if (pendingApproval.getOrDefault(sessionId, false)) {
                                 return Mono.empty();
                             }
-                        } else if (c == '\b' || c == 127) { // backspaces
-                            if (buffer.length() > 0) buffer.deleteCharAt(buffer.length() - 1);
-                        } else if (c >= 32 && c < 127) { // printable ascii characters
-                            buffer.append(c);
+
+                            for (char c : command.toCharArray()) {
+                                if (c == '\r') {
+                                    String fullCmd = buffer.toString().trim();
+                                    if (!isSafeCommand(fullCmd)) {
+                                        pendingApproval.put(sessionId, true);
+                                        outputSink.tryEmitNext("\r\n\u001b[33mCommand '" + fullCmd + "' pending recruiter approval...\u001b[0m\r\n");
+                                        
+                                        // Notify recruiter
+                                        Sinks.Many<Map<String, String>> recruiterSink = recruiterNotificationSinks.get(sessionId);
+                                        if (recruiterSink != null) {
+                                            recruiterSink.tryEmitNext(Map.of(
+                                                "type", "COMMAND_APPROVAL",
+                                                "command", fullCmd,
+                                                "sessionId", sessionId
+                                            ));
+                                        }
+                                        buffer.setLength(0);
+                                        continue; // Do NOT write \r to out
+                                    } else {
+                                        buffer.setLength(0);
+                                    }
+                                } else if (c == 127 || c == '\b') { // Backspace
+                                    if (buffer.length() > 0) buffer.setLength(buffer.length() - 1);
+                                } else if (c == 3) { // Ctrl+C
+                                    buffer.setLength(0);
+                                } else {
+                                    buffer.append(c);
+                                }
+                                out.write(c);
+                            }
+                            out.flush();
+                            dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
+                        } catch (IOException e) {
+                            log.error("Write error", e);
                         }
                     }
-
-                    // Write inputs directly to the container's stdin stream if not intercepted
-                    writeToStream(out, input);
                     return Mono.empty();
                 })
                 .then();
-    }
 ```
-*   `handleIncomingInput(...)`: Intercepts keystroke events.
-*   TTY inputs send character-by-character events. We collect printable characters into a command buffer.
-*   `c == '\r' || c == '\n'`: Triggered when the user presses Enter.
-*   `!isCommandSafe(fullCommand)`: Checks the completed command against the safety whitelist.
-*   `holdCommandForApproval(...)`: Blocks execution if unsafe, holding the command in memory.
-*   `writeToStream(...)`: Standard input fallback routing keystrokes directly to Docker.
-
-```java
-    private boolean isCommandSafe(String cmd) {
-        String base = cmd.split("\\s+")[0];
-        return SAFE_COMMANDS.contains(base.toLowerCase());
-    }
-
-    private void holdCommandForApproval(String wsSessionId, String cmd, PipedOutputStream out) {
-        pendingApproval.put(wsSessionId, cmd);
-        
-        // Notify the recruiter via SSE
-        String payload = String.format("{\"wsSessionId\":\"%s\",\"command\":\"%s\"}", wsSessionId, cmd);
-        recruiterNotificationSink.tryEmitNext(payload);
-
-        // Print a warning to the candidate's terminal screen
-        String warnMsg = "\r\n\u001B[33m[MUTEX SECURITY] Command '" + cmd + "' intercepted and requires Recruiter approval...\u001B[0m\r\n";
-        // To write back to the candidate, we push directly to their output socket
-    }
-```
-*   `holdCommandForApproval(...)`: Paves the interception path. Writes the payload to the recruiter notification sink and outputs an ANSI warning message to the candidate's terminal.
-
-```java
-    public Mono<Void> approveCommand(String wsSessionId) {
-        String cmd = pendingApproval.remove(wsSessionId);
-        PipedOutputStream out = inputStreams.get(wsSessionId);
-        if (cmd != null && out != null) {
-            writeToStream(out, cmd + "\n");
-        }
-        return Mono.empty();
-    }
-
-    public Mono<Void> rejectCommand(String wsSessionId) {
-        pendingApproval.remove(wsSessionId);
-        PipedOutputStream out = inputStreams.get(wsSessionId);
-        if (out != null) {
-            // Write Ctrl+C (ASCII 3) to clear the candidate's current blocked command line
-            writeToStream(out, "\u0003\n");
-        }
-        return Mono.empty();
-    }
-
-    public Flux<String> getRecruiterNotificationStream() {
-        return recruiterNotificationSink.asFlux();
-    }
-}
-```
-*   `approveCommand(...)`: Triggered by recruiter action. Sends the intercepted command string followed by a newline directly into the container stream.
-*   `rejectCommand(...)`: Triggered on rejection. Sends ASCII character `3` (representing `Ctrl+C`) to clear the prompt.
+*   `incomingMono`: Listens to keystroke events from the candidate.
+*   `pendingApproval.getOrDefault(...)`: Blocks typing input if a command is already held for recruiter moderation.
+*   `c == '\r'`: When a carriage return is received, the buffered command is matched against `isSafeCommand()`. If unsafe:
+    1. It blocks the terminal by setting `pendingApproval` to `true`.
+    2. Emits a yellow security warning to the candidate's output stream.
+    3. Emits a `COMMAND_APPROVAL` event containing the command and session ID to the recruiter's SSE sink.
+    4. Skips writing the `\r` character to the container stdin, preventing execution.
 
 ---
 
 ## 3. `TerminalController.java`
 
-REST mappings supporting administrative recruiter interception actions.
+REST mappings supporting administrative recruiter interception actions and notifications.
 
 ```java
 @RestController
 @RequestMapping("/api/terminal")
 @RequiredArgsConstructor
+@PreAuthorize("hasRole('RECRUITER')")
 public class TerminalController {
+
     private final TerminalWebSocketHandler terminalWebSocketHandler;
 
-    @PostMapping("/{wsSessionId}/approve")
-    @PreAuthorize("hasRole('RECRUITER')")
-    public Mono<ApiResponse<Void>> approveCommand(@PathVariable String wsSessionId) {
-        return terminalWebSocketHandler.approveCommand(wsSessionId)
-                .thenReturn(ApiResponse.success("Command approved", null));
+    @PostMapping("/{sessionId}/approve-command")
+    public Mono<ResponseEntity<Void>> approveCommand(
+            @PathVariable String sessionId,
+            @RequestParam boolean approved) {
+        
+        return Mono.fromRunnable(() -> {
+            if (approved) {
+                terminalWebSocketHandler.approveCommand(sessionId);
+            } else {
+                terminalWebSocketHandler.rejectCommand(sessionId);
+            }
+        }).thenReturn(ResponseEntity.ok().build());
     }
 
-    @PostMapping("/{wsSessionId}/reject")
-    @PreAuthorize("hasRole('RECRUITER')")
-    public Mono<ApiResponse<Void>> rejectCommand(@PathVariable String wsSessionId) {
-        return terminalWebSocketHandler.rejectCommand(wsSessionId)
-                .thenReturn(ApiResponse.success("Command rejected", null));
-    }
-
-    @GetMapping(value = "/notifications", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    @PreAuthorize("hasRole('RECRUITER')")
-    public Flux<String> getNotifications() {
-        return terminalWebSocketHandler.getRecruiterNotificationStream();
+    @GetMapping(value = "/notifications/{projectId}", produces = org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
+    public reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<java.util.Map<String, String>>> getNotifications(@PathVariable String projectId) {
+        return terminalWebSocketHandler.subscribeToRecruiterNotifications(projectId)
+                .map(data -> org.springframework.http.codec.ServerSentEvent.<java.util.Map<String, String>>builder()
+                        .data(data)
+                        .build());
     }
 }
 ```
-*   `TerminalController`: Controller exposing endpoint mappings for recruiters to inspect and moderate terminal sessions.
-*   `@PreAuthorize("hasRole('RECRUITER')")`: Secures operations, ensuring only recruiters can approve, reject, or listen to terminal session notifications.
+*   `TerminalController`: Secured REST controller (recruiter access only).
+*   `approveCommand(...)`: Processes a recruiter decision. True triggers terminal input release and execution, false fires Ctrl+C termination.
+*   `getNotifications(...)`: Streams live SSE notifications for a specific `projectId` to the recruiter dashboard.
 
 ---
 
@@ -342,60 +331,59 @@ Handles request proxying, enabling preview of full-stack services running inside
 @RequiredArgsConstructor
 @Slf4j
 public class PreviewProxyController {
-    private final TerminalSessionRepository terminalSessionRepository;
+
     private final DockerTerminalService dockerTerminalService;
+    private final TerminalSessionRepository terminalSessionRepository;
     private final WebClient webClient = WebClient.builder().build();
 
     @RequestMapping("/{sessionId}/{port}/**")
     public Mono<Void> proxyRequest(
             @PathVariable String sessionId,
             @PathVariable int port,
-            ServerWebExchange exchange) {
-
-        return terminalSessionRepository.findBySessionId(sessionId)
-                .switchIfEmpty(Mono.error(ApiException.notFound("Session not found")))
-                .flatMap(ts -> {
-                    Integer hostPort = dockerTerminalService.getMappedHostPort(ts.getContainerId(), port);
-                    if (hostPort == null) {
-                        return Mono.error(ApiException.badRequest("Port is not mapped on container"));
-                    }
-
-                    String rawPath = exchange.getRequest().getURI().getRawPath();
-                    String prefix = "/api/preview/" + sessionId + "/" + port;
-                    String targetPath = rawPath.substring(prefix.length());
-                    if (targetPath.isEmpty()) targetPath = "/";
-
-                    String targetUrl = "http://localhost:" + hostPort + targetPath;
-                    if (exchange.getRequest().getURI().getRawQuery() != null) {
-                        targetUrl += "?" + exchange.getRequest().getURI().getRawQuery();
-                    }
-
-                    return webClient.method(exchange.getRequest().getMethod())
-                            .uri(targetUrl)
+            ServerHttpRequest request,
+            ServerHttpResponse response) {
+        
+        return org.springframework.security.core.context.ReactiveSecurityContextHolder.getContext()
+                .map(ctx -> ctx.getAuthentication().getName())
+                .flatMap(username -> terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
+                        .switchIfEmpty(Mono.error(new RuntimeException("Terminal session not found or not running")))
+                        .flatMap(session -> dockerTerminalService.getMappedHostPort(session.getContainerId(), port))
+                )
+                .flatMap(hostPort -> {
+                    String path = request.getURI().getPath().replaceFirst("/api/preview/" + sessionId + "/" + port, "");
+                    if (path.isEmpty()) path = "/";
+                    String query = request.getURI().getQuery() != null ? "?" + request.getURI().getQuery() : "";
+                    
+                    String targetUrl = "http://localhost:" + hostPort + path + query;
+                    
+                    return webClient.method(request.getMethod() != null ? request.getMethod() : HttpMethod.GET)
+                            .uri(URI.create(targetUrl))
                             .headers(headers -> {
-                                headers.addAll(exchange.getRequest().getHeaders());
-                                headers.remove(HttpHeaders.HOST);
+                                headers.putAll(request.getHeaders());
+                                headers.remove("Host");
                             })
-                            .body(exchange.getRequest().getBody(), org.springframework.core.io.buffer.DataBuffer.class)
+                            .body(request.getBody(), DataBuffer.class)
                             .exchangeToMono(clientResponse -> {
-                                exchange.getResponse().setStatusCode(clientResponse.statusCode());
-                                exchange.getResponse().getHeaders().addAll(clientResponse.headers().asHttpHeaders());
-                                
-                                // Strip X-Frame-Options and Content-Security-Policy to allow iframe rendering
-                                exchange.getResponse().getHeaders().remove(HttpHeaders.X_FRAME_OPTIONS);
-                                exchange.getResponse().getHeaders().remove(HttpHeaders.CONTENT_SECURITY_POLICY);
-
-                                return exchange.getResponse().writeWith(clientResponse.bodyToFlux(org.springframework.core.io.buffer.DataBuffer.class));
+                                response.setStatusCode(clientResponse.statusCode());
+                                response.getHeaders().putAll(clientResponse.headers().asHttpHeaders());
+                                response.getHeaders().remove("X-Frame-Options");
+                                response.getHeaders().remove("Content-Security-Policy");
+                                return response.writeWith(clientResponse.bodyToFlux(DataBuffer.class));
                             });
+                })
+                .onErrorResume(e -> {
+                    log.error("Proxy error: {}", e.getMessage());
+                    response.setStatusCode(org.springframework.http.HttpStatus.BAD_GATEWAY);
+                    return response.setComplete();
                 });
     }
 }
 ```
-*   `PreviewProxyController`: Implements preview proxying.
-*   `@RequestMapping("/{sessionId}/{port}/**")`: Catches all HTTP request types (GET, POST, etc.) and routes them to target paths.
-*   `dockerTerminalService.getMappedHostPort(...)`: Resolves container port configurations.
-*   `webClient.method(...)`: Builds and executes the proxy request to the target container.
-*   `exchange.getResponse().getHeaders().remove(...)`: **Critical Security Action.** Strips `X-Frame-Options` and `Content-Security-Policy` headers returned by client servers, allowing the application preview to safely render in frontend browser iframes.
+*   `PreviewProxyController`: Proxies requests dynamically to the running container port.
+*   `ReactiveSecurityContextHolder`: Validates recruiter/candidate context.
+*   `dockerTerminalService.getMappedHostPort(...)`: Resolves the mapped host port for the requested container port.
+*   `headers.remove("Host")`: Clears incoming host headers so target web client resolves the local port properly.
+*   `response.getHeaders().remove(...)`: Strips `X-Frame-Options` and `Content-Security-Policy` headers to permit rendering of the candidate app in frontend iframes.
 
 ---
 

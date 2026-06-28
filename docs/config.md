@@ -77,10 +77,12 @@ This file uses Spring Security WebFlux to protect your REST APIs.
 ```java
 @Configuration
 @EnableWebFluxSecurity
+@EnableReactiveMethodSecurity
 @RequiredArgsConstructor
 public class SecurityConfig {
 ```
 *   `@EnableWebFluxSecurity`: Triggers Spring Security's reactive (non-blocking) initialization, turning on the `ServerHttpSecurity` DSL.
+*   `@EnableReactiveMethodSecurity`: Enables method-level security (e.g. `@PreAuthorize`) in a reactive flow.
 
 ```java
     private final JwtAuthFilter jwtAuthFilter;
@@ -110,8 +112,9 @@ public class SecurityConfig {
 ```java
                 .authorizeExchange(exchanges -> exchanges
                         .pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .pathMatchers("/api/auth/**", "/api/public/**", "/api/admin/auth/login", "/ws/**", "/swagger-ui/**", "/actuator/health").permitAll()
+                        .pathMatchers("/api/auth/**", "/api/public/**", "/api/admin/auth/login", "/api/tenant-admin/public/**", "/ws/**", "/swagger-ui/**", "/v3/api-docs/**", "/webjars/**", "/actuator/health").permitAll()
                         .pathMatchers("/api/admin/**").hasRole("ADMIN")
+                        .pathMatchers("/api/tenant-admin/**").hasRole("TENANT_ADMIN")
                         .pathMatchers("/api/recruiter/recordings/upload").authenticated()
                         .pathMatchers("/api/recruiter/recordings/upload-url").authenticated()
                         .pathMatchers("/api/recruiter/recordings/complete").authenticated()
@@ -122,8 +125,9 @@ public class SecurityConfig {
 ```
 *   `authorizeExchange()`: The core ruleset.
 *   `.pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()`: Browsers send an `OPTIONS` "pre-flight" request before making a POST request. These requests do not contain JWTs. If we don't `permitAll()` them, Spring Security will block them with a 401 Unauthorized, and CORS will fail in the browser.
-*   `.permitAll()`: Allows unauthenticated access.
-*   `.hasRole("ADMIN")`: Checks the `Authentication` object (injected by your `jwtAuthFilter`) to see if the user's authorities list contains `ROLE_ADMIN`. If not, returns 403 Forbidden.
+*   `.permitAll()`: Allows unauthenticated access to authentication, public endpoints, and Swagger UI/docs.
+*   `.hasRole("ADMIN")`: Restricts paths starting with `/api/admin/` to users holding the `ROLE_ADMIN` role.
+*   `.hasRole("TENANT_ADMIN")`: Restricts organizational administration paths under `/api/tenant-admin/` to users holding the `ROLE_TENANT_ADMIN` role.
 *   `authenticated()` on recording upload paths: Allows practice candidates to upload their video chunks.
 *   `hasRole("RECRUITER")` and `hasAnyRole("PRACTICE", "CANDIDATE")`: Restricts modules by their respective user type.
 *   `.anyExchange().authenticated()`: Catch-all. If a URL is not explicitly listed above, the user MUST have a valid JWT.
@@ -258,8 +262,45 @@ public class SecurityConfig {
         return filePart.transferTo(path).thenReturn(key);
     }
 ```
-*   **Params**: Takes a unique `id` and a `FilePart` (Spring WebFlux's reactive wrapper for an uploaded file).
-*   `transferTo(path)`: Streams the uploaded bytes directly from memory to the hard drive asynchronously. It returns the relative path (`key`) so it can be saved in the MongoDB database. Note: The `saveRecordingChunk` method (not shown) also uses `chunkId` to uniquely identify WebM chunk segments instead of hardcoding `recording.webm`.
+*   `saveProjectZip()`: Streams the uploaded ZIP file to `storage/projects/{id}.zip` asynchronously. It returns the relative path (`projects/{id}.zip`) as a key.
+
+```java
+    public Mono<String> saveSkillZip(String id, FilePart filePart) {
+        String key = "skills/" + id + ".zip";
+        Path dir = Paths.get(STORAGE_DIR, "skills");
+        dir.toFile().mkdirs();
+        Path path = Paths.get(STORAGE_DIR, "skills", id + ".zip");
+        return filePart.transferTo(path).thenReturn(key);
+    }
+```
+*   `saveSkillZip()`: Saves custom AI skill package ZIP archives to `storage/skills/{id}.zip` and returns key `"skills/{id}.zip"`.
+
+```java
+    public Mono<String> saveLogo(String id, FilePart filePart, String extension) {
+        String key = "logos/" + id + extension;
+        Path dir = Paths.get(STORAGE_DIR, "logos");
+        dir.toFile().mkdirs();
+        Path path = Paths.get(STORAGE_DIR, "logos", id + extension);
+        return filePart.transferTo(path).thenReturn(key);
+    }
+```
+*   `saveLogo()`: Streams the uploaded tenant company logo file to `storage/logos/{id}{extension}`. It returns the relative key path `"logos/{id}{extension}"`.
+
+```java
+    public Mono<String> saveRecordingChunk(String projectId, String userEmail, String chunkId, FilePart filePart) {
+        String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
+        String key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
+        Path dir = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail);
+        dir.toFile().mkdirs();
+        Path filePath = Paths.get(STORAGE_DIR, "recordings", projectId, safeEmail, chunkId + ".webm");
+        return org.springframework.core.io.buffer.DataBufferUtils.write(
+                filePart.content(), 
+                filePath, 
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND
+        ).thenReturn(key);
+    }
+```
+*   `saveRecordingChunk()`: Writes candidate screen recording chunks to `storage/recordings/{projectId}/{safeEmail}/{chunkId}.webm` using reactive `DataBufferUtils.write` with file creation/append options. Returns the key path of the saved chunk.
 
 ---
 
@@ -289,3 +330,26 @@ public class SecurityConfig {
     }
 ```
 *   When Spring Boot starts, the `KafkaAdmin` bean reads this `NewTopic` and makes an API call to the Kafka Broker (`localhost:9092`). If the topic `project-events` does not exist, it commands the broker to create it with 3 partitions (allowing 3 consumers to process messages in parallel) and 1 replica.
+
+---
+
+## 9. `WebConfig.java`
+
+Configures static resource routing for WebFlux so that client requests can fetch company logo files directly from local storage.
+
+```java
+@Configuration
+public class WebConfig implements WebFluxConfigurer {
+    @Override
+    public void addResourceHandlers(ResourceHandlerRegistry registry) {
+        String logosPath = Paths.get("storage", "logos").toAbsolutePath().toUri().toString();
+        registry.addResourceHandler("/api/public/logos/**")
+                .addResourceLocations(logosPath);
+    }
+}
+```
+*   `@Configuration`: Declares this class as a configuration source.
+*   `implements WebFluxConfigurer`: Implements custom WebFlux resource mapping interface.
+*   `logosPath`: Resolves the absolute directory path of the `storage/logos` directory as a URI string.
+*   `addResourceHandler("/api/public/logos/**")`: Binds public HTTP URL matching paths.
+*   `addResourceLocations(logosPath)`: Serves files matching the request path directly from the absolute file system path folder.

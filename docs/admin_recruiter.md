@@ -59,12 +59,22 @@ public class AdminController {
     @PostMapping("/projects/generate")
     public Mono<ApiResponse<Project>> generateProject(@RequestBody Map<String, String> request) {
         String description = request.get("description");
-        // ... extracts parameters ...
-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null)
+        String dockerImage = request.get("dockerImage");
+        String difficulty = request.get("difficulty");
+        String category = request.get("category");
+        String language = request.get("language");
+        String apiKey = request.get("apiKey");
+        String model = request.getOrDefault("model", "gpt-4o");
+        // isPublic = true, ownerId = null for Admins
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null, apiKey, model)
                 .map(ApiResponse::success);
     }
 ```
-*   `generateProject()`: Uses the AI generator service to build a project from a prompt. Passes `isPublic=true` and `ownerId=null` because admin-generated projects are globally available templates.
+*   `generateProject()`: Uses the AI generator service to build a project from a prompt.
+*   `request.get(...)`: Extracts configuration variables from the JSON request body.
+*   `request.getOrDefault("model", "gpt-4o")`: Extracts the requested AI model, defaulting to "gpt-4o" if not specified.
+*   `projectGeneratorService.generateProject(...)`: Passes all parameters, including the optional API key and model identifier, with `isPublic=true` and `ownerId=null` because admin-generated projects are globally available templates.
+
 
 ```java
     @GetMapping("/projects/{id}/file-content")
@@ -115,13 +125,32 @@ public class AdminController {
             @RequestBody Project project) {
         return projectService.getProjectById(id, true, null)
                 .flatMap(existing -> {
-                    // ... sets non-null fields from request to existing project ...
+                    if (project.getName() != null) existing.setName(project.getName());
+                    if (project.getDescription() != null) existing.setDescription(project.getDescription());
+                    if (project.getReadme() != null) existing.setReadme(project.getReadme());
+                    if (project.getDifficulty() != null) existing.setDifficulty(project.getDifficulty());
+                    if (project.getTags() != null) existing.setTags(project.getTags());
+                    if (project.getLanguages() != null) existing.setLanguages(project.getLanguages());
+                    if (project.getCategory() != null) existing.setCategory(project.getCategory());
+                    if (project.getProjectS3Key() != null) existing.setProjectS3Key(project.getProjectS3Key());
+                    if (project.getTestCases() != null) existing.setTestCases(project.getTestCases());
+                    if (project.getDockerFilePath() != null) existing.setDockerFilePath(project.getDockerFilePath());
+                    if (project.getEstimatedMinutes() > 0) existing.setEstimatedMinutes(project.getEstimatedMinutes());
+                    if (project.getOrder() >= 0) existing.setOrder(project.getOrder());
+                    if (project.getStatus() != null) existing.setStatus(project.getStatus());
                     return projectService.saveProject(existing);
                 })
                 .map(saved -> ApiResponse.success("Project updated", saved));
     }
 ```
-*   `updateProject()`: A massive patch block that updates specific fields (like tags, difficulty, etc.) without overwriting the entire document.
+*   `updateProject()`: Exposes a PUT endpoint `/api/admin/projects/{id}` to update project configurations.
+*   `@PathVariable String id`: Extracts the target project ID from the request URI path.
+*   `@RequestBody Project project`: Receives the updated project entity properties from the request body.
+*   `projectService.getProjectById(id, true, null)`: Fetches the existing project from MongoDB, using `true` to bypass ownership checks.
+*   `if (project.getX() != null) existing.setX(...)`: Individually maps non-null payload fields (name, description, readme, difficulty, tags, languages, category, projectS3Key, testCases, dockerFilePath, estimatedMinutes, order, status) to avoid overwriting existing properties with nulls.
+*   `projectService.saveProject(existing)`: Saves the modified entity back to MongoDB.
+*   `map(saved -> ...)`: Wraps the updated and saved project in a successful `ApiResponse` container.
+
 
 ```java
     @PatchMapping("/projects/{id}/toggle")
@@ -147,7 +176,9 @@ public class AdminController {
 
 ```java
     @PutMapping("/projects/{id}/testcases/{tcId}")
-    public Mono<ApiResponse<Project>> upsertTestCase(...) {
+    public Mono<ApiResponse<Project>> upsertTestCase(
+            @PathVariable String id, @PathVariable String tcId,
+            @RequestBody Map<String, Object> testCase) {
         return projectService.getProjectById(id, true, null)
                 .flatMap(p -> {
                     Map<String, Object> tcs = p.getTestCases();
@@ -160,11 +191,24 @@ public class AdminController {
                 .map(saved -> ApiResponse.success("Test case saved", saved));
     }
 ```
-*   `upsertTestCase()`: Interacts with the `HashMap` inside the `Project` document to add or update a specific test case without overwriting others.
+*   `upsertTestCase()`: Maps to PUT `/api/admin/projects/{id}/testcases/{tcId}` to save/update a specific test case within the project.
+*   `@PathVariable String id`: Extracts the project identifier from the path.
+*   `@PathVariable String tcId`: Extracts the testcase identifier from the path.
+*   `@RequestBody Map<String, Object> testCase`: Captures the testcase properties as a generic Map.
+*   `projectService.getProjectById(id, true, null)`: Retrieves the target project, bypassing admin scope constraints.
+*   `p.getTestCases()`: Reads the existing testcases map on the project.
+*   `if (tcs == null) tcs = new HashMap<>()`: Reconstructs the map if null.
+*   `testCase.put("id", tcId)`: Explicitly anchors the key within the test case payload.
+*   `tcs.put(tcId, testCase)`: Appends or replaces the key-value pair.
+*   `p.setTestCases(tcs)`: Updates the project with the mutated testcase dictionary.
+*   `projectService.saveProject(p)`: Commits the updated project document to MongoDB.
+*   `map(saved -> ...)`: Transforms the result to a successful `ApiResponse` envelope containing the saved project.
+
 
 ```java
     @DeleteMapping("/projects/{id}/testcases/{tcId}")
-    public Mono<ApiResponse<Project>> deleteTestCase(...) {
+    public Mono<ApiResponse<Project>> deleteTestCase(
+            @PathVariable String id, @PathVariable String tcId) {
         return projectService.getProjectById(id, true, null)
                 .flatMap(p -> {
                     if (p.getTestCases() != null) p.getTestCases().remove(tcId);
@@ -173,7 +217,14 @@ public class AdminController {
                 .map(saved -> ApiResponse.success("Test case deleted", saved));
     }
 ```
-*   `deleteTestCase()`: Removes a specific test case from the project's HashMap.
+*   `deleteTestCase()`: Maps to DELETE `/api/admin/projects/{id}/testcases/{tcId}` to delete a specific testcase.
+*   `@PathVariable String id`: Extracts project ID from path.
+*   `@PathVariable String tcId`: Extracts testcase ID from path to delete.
+*   `projectService.getProjectById(id, true, null)`: Fetches the project template bypassing access restrictions.
+*   `if (p.getTestCases() != null) p.getTestCases().remove(tcId)`: Safely removes the test case from the Map by key.
+*   `projectService.saveProject(p)`: Saves the modified project back to MongoDB.
+*   `map(saved -> ...)`: Maps the saved project to a success response envelope.
+
 
 ```java
     @GetMapping("/recruiters")
@@ -191,10 +242,40 @@ public class AdminController {
     @PostMapping("/recruiters")
     @ResponseStatus(HttpStatus.CREATED)
     public Mono<ApiResponse<RecruiterUser>> createRecruiter(@RequestBody CreateRecruiterRequest req) {
-        // ... checks existence, builds RecruiterUser, hashes password, saves ...
+        return recruiterUserRepository.existsByCompanyEmail(req.companyEmail())
+                .flatMap(exists -> {
+                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
+                    RecruiterUser r = RecruiterUser.builder()
+                            .id(UUID.randomUUID().toString())
+                            .name(req.name())
+                            .companyEmail(req.companyEmail())
+                            .passwordHash(passwordEncoder.encode(req.password()))
+                            .companyName(req.companyName() != null ? req.companyName() : "")
+                            .companyWebsite(req.companyWebsite() != null ? req.companyWebsite() : "")
+                            .role(UserRole.RECRUITER)
+                            .emailVerified(true)
+                            .createdAt(LocalDateTime.now())
+                            .updatedAt(LocalDateTime.now())
+                            .build();
+                    return recruiterUserRepository.save(r);
+                })
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Recruiter created", saved);
+                });
     }
 ```
 *   `createRecruiter()`: Allows an Admin to manually bypass OTP flows and forcefully create a new Recruiter account.
+*   `@ResponseStatus(HttpStatus.CREATED)`: Returns HTTP 201 Created status on success.
+*   `recruiterUserRepository.existsByCompanyEmail(...)`: Confirms uniqueness of recruiter's email.
+*   `ApiException.conflict(...)`: Raises an HTTP 409 error if the email is already registered.
+*   `passwordEncoder.encode(req.password())`: Encrypts the raw password string.
+*   `RecruiterUser.builder()`: Hydrates the entity model properties.
+*   `role(UserRole.RECRUITER)`: Formally sets the user's authorization role.
+*   `emailVerified(true)`: Sets verification status to true directly.
+*   `recruiterUserRepository.save(r)`: Persists the recruiter entity in MongoDB.
+*   `saved.setPasswordHash(null)`: Strips the password hash from the successful response payload.
+
 
 ```java
     @DeleteMapping("/recruiters/{id}")
@@ -293,18 +374,58 @@ Handles all operations for recruiters managing their private projects and candid
 @Slf4j
 @SecurityRequirement(name = "Bearer Authentication")
 public class RecruiterController {
-    // ... extensive Dependency Injection ...
+    private final com.mutex.ai.service.LlmModelFetchService llmModelFetchService;
+    private final ProjectService projectService;
+    private final ProjectGeneratorService projectGeneratorService;
+    private final ScreenRecordingService screenRecordingService;
+    private final com.mutex.config.LocalStorageService localStorageService;
+    private final com.mutex.terminal.service.DockerTerminalService dockerTerminalService;
+    private final com.mutex.terminal.handler.TerminalWebSocketHandler terminalWebSocketHandler;
+    private final com.mutex.project.repository.ProjectSessionRepository projectSessionRepository;
+    private final com.mutex.terminal.repository.TerminalSessionRepository terminalSessionRepository;
 ```
+*   `llmModelFetchService`: Injects the service responsible for querying LLM models.
+*   `projectService`: Injects the service that provides CRUD operations on projects.
+*   `projectGeneratorService`: Injects the service that handles automated AI project templates generation.
+*   `screenRecordingService`: Injects the service managing candidate recording tracking.
+*   `localStorageService`: Injects the service handling storage tasks (ZIP/recording chunks).
+*   `dockerTerminalService`: Injects the service controlling docker container environment synchronizations.
+*   `terminalWebSocketHandler`: Injects the handler used to push file tree refresh commands over websockets.
+*   `projectSessionRepository`: Injects the MongoDB repository tracking active candidate exams.
+*   `terminalSessionRepository`: Injects the repository for terminal connection state management.
+
 
 ```java
-    @PostMapping("/projects/generate")
-    public Mono<ApiResponse<Project>> generateProject(...) {
-        // ... extracts prompt ...
-        return projectGeneratorService.generateProject(..., false, authentication.getName())
+    @PostMapping("/llm/models/fetch")
+    @Operation(summary = "Fetch available models from LLM provider")
+    public Mono<ApiResponse<List<com.mutex.recruiter.dto.LlmModelDto>>> fetchModels(@RequestBody com.mutex.recruiter.dto.FetchModelsRequest request) {
+        return llmModelFetchService.fetchModels(request.getProvider(), request.getApiKey(), request.getEndpoint())
                 .map(ApiResponse::success);
     }
 ```
-*   `generateProject()`: AI generation route. Passes `isPublic=false` and `ownerId=authentication.getName()` to guarantee the generated project belongs strictly to this recruiter.
+*   `fetchModels()`: Fetches dynamically supported models directly from the selected LLM provider.
+*   `llmModelFetchService.fetchModels(...)`: Queries provider-specific metadata endpoints using the recruiter's supplied API credentials and returns model identifiers with context lengths.
+
+```java
+    @PostMapping("/projects/generate")
+    @Operation(summary = "Generate a project using AI based on description")
+    public Mono<ApiResponse<Project>> generateProject(
+            @RequestBody Map<String, String> request,
+            Authentication authentication) {
+        String description = request.get("description");
+        String dockerImage = request.get("dockerImage");
+        String difficulty = request.get("difficulty");
+        String category = request.get("category");
+        String language = request.get("language");
+        String apiKey = request.get("apiKey");
+        String model = request.get("model");
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName(), apiKey, model)
+                .map(ApiResponse::success);
+    }
+```
+*   `generateProject()`: AI generation route. Maps incoming challenge descriptions and options.
+*   `apiKey` & `model`: Optional inputs to customize the LLM client that generates the project template.
+*   `projectGeneratorService.generateProject(...)`: Generates boilerplate, tests, and configurations, passing `isPublic=false` and `ownerId=authentication.getName()` to guarantee ownership scopes are locked to this recruiter.
 
 ```java
     @GetMapping("/projects")
@@ -320,36 +441,47 @@ public class RecruiterController {
 
 ```java
     @PostMapping(value = "/projects/{projectId}/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Mono<ApiResponse<Map<String, String>>> uploadProjectFiles(...) {
-        return localStorageService.saveProjectZip(projectId, file)
-                .flatMap(key ->
-                        projectService.getProjectById(projectId, false, authentication.getName())
-                                .flatMap(existing -> {
-                                    existing.setProjectS3Key(key);
-                                    return projectService.saveProject(existing);
-                                })
-                                .flatMap(savedProject ->
-                                        projectSessionRepository.findByProjectIdAndStatus(projectId, "ACTIVE")
-                                                .flatMap(session -> {
-                                                    session.setProjectS3Key(key);
-                                                    return projectSessionRepository.save(session)
-                                                            .then(terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
-                                                            .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key))
-                                                })
-                                                .collectList()
-                                )
+    public Mono<ApiResponse<Map<String, String>>> uploadProjectFiles(
+            @PathVariable String projectId,
+            @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
+            Authentication authentication) {
+        return projectService.getProjectById(projectId, false, authentication.getName())
+                .flatMap(project -> localStorageService.saveProjectZip(projectId, file)
+                        .flatMap(key ->
+                                projectService.getProjectById(projectId, false, authentication.getName())
+                                        .flatMap(existing -> {
+                                            existing.setProjectS3Key(key);
+                                            return projectService.saveProject(existing);
+                                        })
+                                        .flatMap(savedProject ->
+                                                projectSessionRepository.findByProjectIdAndStatus(projectId, "ACTIVE")
+                                                        .flatMap(session -> {
+                                                            session.setProjectS3Key(key);
+                                                            return projectSessionRepository.save(session)
+                                                                    .then(terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
+                                                                    .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key));
+                                                        })
+                                                        .collectList()
+                                        )
+                                        .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
+                        )
                 );
     }
 ```
 *   `uploadProjectFiles()`: This has incredibly complex background synchronization logic.
-*   1. Saves the ZIP file.
-*   2. Checks if the recruiter actually owns the project.
-*   3. Queries all **Active Candidate Sessions** currently taking this test (`findByProjectIdAndStatus(..., "ACTIVE")`).
-*   4. Pushes the new ZIP directly into their running Docker containers using `dockerTerminalService.extractS3ZipToContainer()`. This allows live updates to candidate exams without restarting their environments!
+*   1. Verifies that the recruiter has ownership/access to the project by querying `projectService.getProjectById` prior to writing any data.
+*   2. Saves the uploaded ZIP file using `localStorageService.saveProjectZip()`.
+*   3. Re-fetches the project entity and updates the `projectS3Key` field.
+*   4. Queries all **Active Candidate Sessions** currently taking this test (`findByProjectIdAndStatus(..., "ACTIVE")`).
+*   5. Pushes the new ZIP directly into their running Docker containers using `dockerTerminalService.extractS3ZipToContainer()`. This allows live updates to candidate exams without restarting their environments!
 
 ```java
     @PutMapping("/projects/{projectId}/files")
-    public Mono<ApiResponse<Void>> updateProjectFile(...) {
+    public Mono<ApiResponse<Void>> updateProjectFile(
+            @PathVariable String projectId,
+            @RequestParam String path,
+            @Valid @RequestBody com.mutex.project.dto.FileContentRequest request,
+            Authentication authentication) {
         String key = "projects/" + projectId + ".zip";
         return localStorageService.updateFileInZip(key, path, request.content())
                 .then(dockerTerminalService.syncFileUpdate(projectId, path, request.content()))
@@ -360,48 +492,85 @@ public class RecruiterController {
     }
 ```
 *   `updateProjectFile()`: Modifies a single file inside the ZIP archive.
+*   `@PathVariable String projectId`: Extracts the project identifier.
+*   `@RequestParam String path`: Extracts the relative path of the file to modify.
+*   `@RequestBody FileContentRequest request`: Wraps the new string contents of the target file.
+*   `localStorageService.updateFileInZip(...)`: Persists the updated content into the static project template ZIP file.
 *   `syncFileUpdate()`: Injects this specific file change directly into all running candidate Docker containers.
 *   `terminalWebSocketHandler.broadcastToProject()`: Sends a WebSocket event to all candidates taking the test, forcing their browser IDEs to refresh the file tree.
 
+
 ```java
     @PostMapping("/projects/{projectId}/share")
-    public Mono<ApiResponse<Void>> shareProject(...) {
+    public Mono<ApiResponse<Void>> shareProject(
+            @PathVariable String projectId,
+            @Valid @RequestBody ShareProjectRequest request,
+            Authentication authentication) {
         return projectService.shareProject(projectId, request, authentication.getName())
                 .thenReturn(ApiResponse.successMessage("Project shared successfully"));
     }
 ```
 *   `shareProject()`: Delegates to service to create `ProjectAccess` records and send SMTP invitation emails.
+*   `@PathVariable String projectId`: Extracts the project identifier to share.
+*   `@RequestBody ShareProjectRequest request`: Maps the target emails list and expiration configuration.
+*   `projectService.shareProject(...)`: Persists project access metadata and fires invitations.
 
 ```java
     @PutMapping("/projects/{projectId}/access/{email}/revoke")
-    public Mono<ApiResponse<Void>> revokeAccess(...) {
+    public Mono<ApiResponse<Void>> revokeAccess(
+            @PathVariable String projectId,
+            @PathVariable String email,
+            Authentication authentication) {
         return projectService.revokeAccess(projectId, email, authentication.getName())
                 .thenReturn(ApiResponse.successMessage("Access revoked successfully"));
     }
 ```
 *   `revokeAccess()`: Blocks a candidate from taking the test by setting `active=0` on their `ProjectAccess` record.
+*   `@PathVariable String email`: Candidate email whose access is to be revoked.
+*   `projectService.revokeAccess(...)`: Saves the revoked state and revokes any active tokens.
 
 ```java
     @PostMapping("/projects/{projectId}/settings/llm/{email}")
-    public Mono<ApiResponse<UserLLMSettings>> updateLLMSettings(...) {
+    public Mono<ApiResponse<UserLLMSettings>> updateLLMSettings(
+            @PathVariable String projectId,
+            @PathVariable String email,
+            @Valid @RequestBody LLMSettingsRequest request,
+            Authentication authentication) {
         return projectService.saveLLMSettings(projectId, email, request, authentication.getName())
                 .map(ApiResponse::success);
     }
 ```
 *   `updateLLMSettings()`: Allows recruiters to customize how strict the AI Copilot is for a specific candidate.
+*   `@PathVariable String projectId`: Project identifier.
+*   `@PathVariable String email`: Candidate email address.
+*   `@RequestBody LLMSettingsRequest request`: Configured constraints (disable copilot, disable copy-paste, limit requests).
+
 
 ```java
     @GetMapping("/recordings/upload-url")
-    public Mono<ApiResponse<Map<String, String>>> generateUploadUrl(...) {
+    public Mono<ApiResponse<Map<String, String>>> generateUploadUrl(
+            @RequestParam String projectId,
+            @RequestParam String userEmail,
+            @RequestParam String chunkId,
+            Authentication authentication) {
         return screenRecordingService.generateUploadUrl(projectId, userEmail, chunkId)
                 .map(ApiResponse::success);
     }
 ```
 *   `generateUploadUrl()`: The frontend browser hits this to figure out where to upload its next 5-second WebM screen recording chunk.
+*   `@RequestParam String projectId`: Project ID parameter.
+*   `@RequestParam String userEmail`: Candidate email address parameter.
+*   `@RequestParam String chunkId`: Monotonically increasing sequence chunk ID.
+
 
 ```java
     @PostMapping(value = "/recordings/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Mono<ApiResponse<Map<String, String>>> uploadRecordingChunk(...) {
+    public Mono<ApiResponse<Map<String, String>>> uploadRecordingChunk(
+            @RequestParam String projectId,
+            @RequestParam String userEmail,
+            @RequestParam String chunkId,
+            @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
+            Authentication authentication) {
         long size = file.headers().getContentLength();
         return localStorageService.saveRecordingChunk(projectId, userEmail, chunkId, file)
                 .flatMap(recordingS3Key -> screenRecordingService.saveChunkMetadata(projectId, userEmail, recordingS3Key, size > 0 ? size : 0)
@@ -409,6 +578,10 @@ public class RecruiterController {
     }
 ```
 *   `uploadRecordingChunk()`: Receives a 5-second video blob, saves it to storage, and appends the metadata to the `ScreenRecording` tracking document in MongoDB. Note that ownership validation (`getProjectById` requiring Recruiter access) was removed so candidates can upload their chunks directly.
+*   `@RequestPart("file") FilePart file`: The binary file part mapping the video chunk payload.
+*   `localStorageService.saveRecordingChunk(...)`: Saves the WebM chunk locally.
+*   `screenRecordingService.saveChunkMetadata(...)`: Commits/appends chunk tracking data reactively.
+
 
 ```java
     @GetMapping("/recordings/view")
@@ -460,7 +633,13 @@ public class ScreenRecordingService {
                     return screenRecordingRepository.findByRecruiterProjectIdAndUserEmailAndStatus(projectId, userEmail, "RECORDING")
                             .switchIfEmpty(Mono.defer(() -> {
                                 ScreenRecording recording = ScreenRecording.builder()
-                                        // ... initialize recording ...
+                                        .id(UUID.randomUUID().toString())
+                                        .recruiterId(recruiterId)
+                                        .recruiterProjectId(projectId)
+                                        .userEmail(userEmail)
+                                        .s3ChunkKeys(new ArrayList<>())
+                                        .totalSizeBytes(0L)
+                                        .startedAt(LocalDateTime.now())
                                         .status("RECORDING")
                                         .build();
                                 return screenRecordingRepository.save(recording);

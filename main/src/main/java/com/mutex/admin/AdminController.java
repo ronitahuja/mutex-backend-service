@@ -71,8 +71,9 @@ public class AdminController {
         String category = request.get("category");
         String language = request.get("language");
         String apiKey = request.get("apiKey");
+        String model = request.getOrDefault("model", "gpt-4o");
         // isPublic = true, ownerId = null for Admins
-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null, apiKey)
+        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null, apiKey, model)
                 .map(ApiResponse::success);
     }
 

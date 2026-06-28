@@ -227,6 +227,9 @@ public class ProjectService {
     public Mono<Void> shareProject(String projectId, ShareProjectRequest request, String recruiterId) {
         return getProjectById(projectId, false, recruiterId)
                 .flatMap(project -> {
+                    if (!"COMPLETED".equals(project.getIndexingStatus())) { 
+                        throw com.mutex.common.exception.ApiException.badRequest("Cannot share or publish project while indexing is incomplete."); 
+                    }
                     project.setStatus("ACTIVE");
                     return projectRepository.save(project)
                             .thenMany(Flux.fromIterable(request.emails())
@@ -257,6 +260,7 @@ public class ProjectService {
 ```
 *   `shareProject()`: Grants candidates access permissions to private projects and sends out email invitations.
 *   `getProjectById(projectId, false, recruiterId)`: Fetches target project validating recruiter owns it.
+*   `if (!"COMPLETED".equals(project.getIndexingStatus()))`: **New Check.** Blocks sharing/publishing a project unless the codebase indexing is fully completed (so that AI chat capabilities are ready).
 *   `project.setStatus("ACTIVE")`: Ensures template is in `"ACTIVE"` status.
 *   `projectRepository.save(project)`: Updates status in database.
 *   `thenMany(...)`: Chits down to multi-item publisher to process multiple candidate invites.
@@ -533,6 +537,8 @@ public class ProjectSessionService {
                                 .projectId(template.getId())
                                 .projectS3Key(template.getProjectS3Key()) // Inherit the template's source code
                                 .testCases(template.getTestCases())       // Inherit the test cases
+                                .dockerFilePath(template.getDockerFilePath())
+                                .llmOptions(template.getLlmOptions())     // Inherit LLM options
                                 .status("ACTIVE")
                                 .build();
                         return projectSessionRepository.save(session);
@@ -669,12 +675,18 @@ public class ProjectSessionService {
 
 ```java
     private ProjectResponse toResponse(ProjectSession session) {
+        java.util.List<com.mutex.project.dto.LlmOptionPublic> publicOptions = null;
+        if (session.getLlmOptions() != null) {
+            publicOptions = session.getLlmOptions().stream()
+                .map(opt -> new com.mutex.project.dto.LlmOptionPublic(opt.getId(), opt.getProvider(), opt.getModel()))
+                .toList();
+        }
         return new ProjectResponse(
                 session.getId(), session.getUserId(), session.getUserRole(),
                 session.getProjectId(), session.getName(), session.getDescription(),
                 session.getProjectS3Key(), session.getDockerFilePath(),
                 session.getStatus(), session.getElapsedSeconds(), session.getCreatedAt(),
-                session.getUpdatedAt(), session.getSubmittedAt()
+                session.getUpdatedAt(), session.getSubmittedAt(), publicOptions
         );
     }
 ```
@@ -700,15 +712,25 @@ public class ProjectGeneratorService {
 *   Pulls the OpenAI API key and models from `application.yml`.
 
 ```java
-    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId) {
+    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId, String openAiApiKey, String model) {
+        if (openAiApiKey == null || openAiApiKey.isEmpty()) {
+            return Mono.error(ApiException.badRequest("OpenAI API key not configured"));
+        }
+        if (model == null || model.isEmpty()) {
+            return Mono.error(ApiException.badRequest("OpenAI model not configured for generation"));
+        }
+
         String systemPrompt = buildGenerationSystemPrompt();
         String userPrompt = buildGenerationUserPrompt(description, dockerImage, difficulty, category, language);
 
-        return callOpenAI(systemPrompt, userPrompt)
+        return callOpenAI(systemPrompt, userPrompt, openAiApiKey, model)
                 .flatMap(aiResponse -> parseAndSaveProject(aiResponse, dockerImage, difficulty, category, language, isPublic, ownerId));
     }
 ```
-*   `generateProject()`: Orchestrates the AI flow.
+*   `generateProject()`: Orchestrates the AI flow. Accepts method-level `openAiApiKey` and `model` configurations passed down from the controller.
+*   `if (openAiApiKey == null ...)`: Validates that an API key was supplied.
+*   `if (model == null ...)`: Validates that a model was selected.
+*   `callOpenAI(...)`: Invokes the LLM completion service with the specified model and credentials.
 
 ```java
     private String buildGenerationSystemPrompt() {
@@ -739,14 +761,24 @@ public class ProjectGeneratorService {
 
 ```java
     @SuppressWarnings("unchecked")
-    private Mono<String> callOpenAI(String systemPrompt, String userPrompt) {
+    private Mono<String> callOpenAI(String systemPrompt, String userPrompt, String openAiApiKey, String model) {
         WebClient client = WebClient.builder()
-                .baseUrl(openAiBaseUrl)
                 .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + openAiApiKey)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
-        // ... builds Map requestBody ...
+        List<Map<String, String>> messages = List.of(
+                Map.of("role", "system", "content", systemPrompt),
+                Map.of("role", "user", "content", userPrompt)
+        );
+        Map<String, Object> requestBody = Map.of(
+                "model", model,
+                "messages", messages,
+                "max_tokens", 4096,
+                "temperature", 0.7
+        );
+
         return client.post()
-                .uri("/chat/completions")
+                .uri("https://api.openai.com/v1/chat/completions")
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToMono(Map.class)
@@ -756,7 +788,14 @@ public class ProjectGeneratorService {
                 });
     }
 ```
-*   `callOpenAI()`: Uses Spring `WebClient` to make a non-blocking HTTP POST request to the OpenAI REST API. Parses the massive JSON response down to just the assistant's string reply.
+*   `callOpenAI()`: Uses Spring `WebClient` to make a non-blocking HTTP POST request to the OpenAI REST API. Passes the method-level `openAiApiKey` and `model` parameters.
+*   `WebClient.builder()`: Builds a non-blocking client instance.
+*   `defaultHeader(...)`: Sets Authorization bearer and Content-Type headers dynamically.
+*   `messages`: Construct list containing system and user prompts.
+*   `requestBody`: Map representation of request JSON payload.
+*   `uri("https://api.openai.com/v1/chat/completions")`: Direct target endpoint for OpenAI completions.
+*   `bodyToMono(Map.class)`: Decodes response body reactive stream into a Map representation.
+*   `choices.get(0)`: Extracts the first completion choice returned by the model.
 
 ```java
     private Mono<Project> parseAndSaveProject(String aiResponse, ...) {
@@ -809,12 +848,15 @@ public class ProjectGeneratorService {
 ## 5. DTOs and Models
 
 ### Models (Database Entities)
-*   **`Project.java`**: The master template. Fields: `id`, `name`, `description`, `readme`, `difficulty`, `tags`, `languages`, `category`, `projectS3Key` (ZIP path), `dockerFilePath`, `testCases` (HashMap of commands/expected outputs), `estimatedMinutes`, `isPublic`, `ownerId`.
-*   **`ProjectSession.java`**: A transient workspace. Fields: `id`, `userId`, `userRole`, `projectId` (link to template), `projectS3Key`, `testCases`, `dockerFilePath`, `status` (`ACTIVE`/`SUBMITTED`), `elapsedSeconds`, `submittedAt`.
+*   **`Project.java`**: The master template. Fields: `id`, `name`, `description`, `readme`, `difficulty`, `tags`, `languages`, `category`, `projectS3Key` (ZIP path), `dockerFilePath`, `testCases` (HashMap of commands/expected outputs), `estimatedMinutes`, `isPublic`, `ownerId`, `indexingStatus` (Enum/String: `NONE`, `IN_PROGRESS`, `COMPLETED`, `FAILED`), `llmOptions` (List of `LlmOption`).
+*   **`ProjectSession.java`**: A transient workspace. Fields: `id`, `userId`, `userRole`, `projectId` (link to template), `projectS3Key`, `testCases`, `dockerFilePath`, `status` (`ACTIVE`/`SUBMITTED`), `elapsedSeconds`, `submittedAt`, `llmOptions` (List of `LlmOption`).
+*   **`LlmOption.java`**: Represents a configured language model provider. Fields: `id`, `provider`, `model`, `apiKey`, `temperature`, `systemPrompt`, `createdAt`, `updatedAt`.
 
 ### Repositories
 *   **`ProjectRepository.java`**: Queries by `ownerId`, `isPublic`, and `status`.
 *   **`ProjectSessionRepository.java`**: Queries by `userId`, or by `projectId` & `status` (to find candidates currently taking a test).
 
 ### DTOs
-*   **`CreateProjectRequest.java`**, **`FileContentRequest.java`**, **`ProjectResponse.java`**: Standard payloads for REST serialization.
+*   **`CreateProjectRequest.java`**, **`FileContentRequest.java`**: Standard payloads for REST serialization.
+*   **`ProjectResponse.java`**: Extended to contain a mapped list of public-facing `LlmOptionPublic` records (excluding sensitive credentials like API keys).
+*   **`LlmOptionPublic.java`**: A sanitized public view of a language model. Fields: `id`, `provider`, `model`.

@@ -778,69 +778,756 @@ public class LlmMessageChunk {
 *   Data transfer model parsing partial text streams or assembled tool execution specifications.
 
 ### `OpenAiApi.java`
+
+Implements the `LlmApi` interface to call OpenAI's streaming chat endpoint.
+
 ```java
+package com.mutex.ai.service.llm;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Flux;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+@Slf4j
 public class OpenAiApi implements LlmApi {
-    // ... Constructor mapping headers ...
+    private final String apiKey;
+    private final String baseUrl;
+    private final WebClient webClient;
+```
+* `OpenAiApi`: Class implementing `LlmApi` utilizing Lombok logging.
+* `apiKey`, `baseUrl`, `webClient`: Internal configuration properties for accessing OpenAI.
+
+```java
+    public OpenAiApi(String apiKey, WebClient.Builder webClientBuilder) {
+        this.apiKey = apiKey;
+        this.baseUrl = "https://api.openai.com/v1";
+        this.webClient = webClientBuilder
+                .baseUrl(this.baseUrl)
+                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + this.apiKey)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+```
+* `OpenAiApi(...)`: Constructor initializing base url, API key authorization header, and building the web client.
+
+```java
     @Override
-    public Flux<LlmMessageChunk> streamChat(...) {
-        // Formats requests with "messages", "stream": true, and "tools".
-        // Decodes line SSE prefixes "data: ", maps "choices[0].delta.content" to content chunks,
-        // and accumulates tool details, emitting them when "finish_reason" equals "tool_calls".
+    @SuppressWarnings("unchecked")
+    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+        List<Map<String, Object>> finalMessages = new ArrayList<>();
+        if (systemPrompt != null && !systemPrompt.isEmpty()) {
+            finalMessages.add(Map.of("role", "system", "content", systemPrompt));
+        }
+        finalMessages.addAll(messages);
+```
+* `streamChat(...)`: Implements unified streaming chat flow.
+* `finalMessages`: Buffer storing system rules as a virtual prefix message.
+* `addAll(messages)`: Appends subsequent conversation logs.
+
+```java
+        Map<String, Object> requestBody = new HashMap<>();
+        requestBody.put("model", model);
+        requestBody.put("messages", finalMessages);
+        requestBody.put("stream", true);
+        requestBody.put("max_tokens", 2048);
+        if (temperature != null) {
+            requestBody.put("temperature", temperature);
+        }
+        if (tools != null && !tools.isEmpty()) {
+            requestBody.put("tools", tools);
+        }
+```
+* `requestBody`: Builds the JSON completion payload.
+* `stream`, `max_tokens`: Enforces server-sent events stream response and output token limit.
+* `temperature` & `tools`: Optional elements populated only when provided.
+
+```java
+        StringBuilder toolCallId = new StringBuilder();
+        StringBuilder toolCallName = new StringBuilder();
+        StringBuilder toolCallArgs = new StringBuilder();
+```
+* `toolCallId`, `toolCallName`, `toolCallArgs`: Stateful builders that reconstruct chunked JSON tool invocations across individual SSE frames.
+
+```java
+        return webClient.post()
+                .uri("/chat/completions")
+                .bodyValue(requestBody)
+                .retrieve()
+                .bodyToFlux(String.class)
+                .filter(line -> line.startsWith("data: ") && !line.equals("data: [DONE]"))
+```
+* `post().uri("/chat/completions")`: Dispatches POST request.
+* `bodyToFlux(String.class)`: Receives streaming chunk strings.
+* `filter(...)`: Filters standard Server-Sent Events headers, ignoring stream end token `[DONE]`.
+
+```java
+                .mapNotNull(line -> {
+                    try {
+                        String json = line.substring(6);
+                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+                        List<Map<String, Object>> choices = (List<Map<String, Object>>) response.get("choices");
+```
+* `line.substring(6)`: Strips `data: ` prefix to isolate the raw JSON.
+* `readValue(json, Map.class)`: Instantiates a map of properties from the raw line.
+* `choices`: Extracts list of output completions.
+
+```java
+                        if (choices != null && !choices.isEmpty()) {
+                            Map<String, Object> choice = choices.get(0);
+                            Map<String, Object> delta = (Map<String, Object>) choice.get("delta");
+                            LlmMessageChunk chunk = new LlmMessageChunk();
+```
+* `choice`: Inspects the primary completion option.
+* `delta`: Retrieves incremental content properties.
+* `LlmMessageChunk`: Instantiates a blank generic output envelope.
+
+```java
+                            if (delta != null) {
+                                if (delta.containsKey("content") && delta.get("content") != null) {
+                                    chunk.setContent((String) delta.get("content"));
+                                    return chunk;
+                                }
+```
+* `delta.containsKey("content")`: If regular chat text is present, sets content and emits the chunk immediately.
+
+```java
+                                if (delta.containsKey("tool_calls")) {
+                                    List<Map<String, Object>> toolCalls = (List<Map<String, Object>>) delta.get("tool_calls");
+                                    if (toolCalls != null && !toolCalls.isEmpty()) {
+                                        Map<String, Object> tc = toolCalls.get(0);
+                                        if (tc.containsKey("id") && tc.get("id") != null) {
+                                            toolCallId.append(tc.get("id"));
+                                        }
+                                        if (tc.containsKey("function")) {
+                                            Map<String, Object> func = (Map<String, Object>) tc.get("function");
+                                            if (func.containsKey("name") && func.get("name") != null) {
+                                                toolCallName.append(func.get("name"));
+                                            }
+                                            if (func.containsKey("arguments") && func.get("arguments") != null) {
+                                                toolCallArgs.append(func.get("arguments"));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+```
+* `delta.containsKey("tool_calls")`: Inspects if a tool signature is streaming.
+* `append(...)`: Aggregates the tool's ID, function name, and serial arguments across multiple frames.
+
+```java
+                            String finishReason = (String) choice.get("finish_reason");
+                            if ("tool_calls".equals(finishReason)) {
+                                chunk.setToolCallId(toolCallId.toString());
+                                chunk.setToolCallName(toolCallName.toString());
+                                chunk.setToolCallArgs(toolCallArgs.toString());
+                                return chunk;
+                            }
+                        }
+                        return null;
+                    } catch (Exception e) {
+                        return null;
+                    }
+                })
+```
+* `finishReason`: Detects why the generation stopped. If `tool_calls` is returned, it means the tool call collection is complete. Emits the fully assembled `LlmMessageChunk`.
+* `catch`: Suppresses parsing glitches on empty metadata frames, returning `null`.
+
+```java
+                .onErrorResume(e -> {
+                    log.error("Error streaming OpenAI response: {}", e.getMessage());
+                    LlmMessageChunk errChunk = new LlmMessageChunk();
+                    errChunk.setContent("Error getting AI response: " + e.getMessage());
+                    return Flux.just(errChunk);
+                });
     }
 }
 ```
+* `onErrorResume(...)`: Logs errors and yields a user-facing error message chunk in the stream.
+
 
 ### `ClaudeApi.java`
+
+Implements the `LlmApi` interface for Anthropic Claude's message streaming format.
+
 ```java
+package com.mutex.ai.service.llm;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Flux;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+@Slf4j
 public class ClaudeApi implements LlmApi {
-    // ... Constructor setting base URL to anthropic API and injecting headers ...
+    private final String apiKey;
+    private final String baseUrl;
+    private final WebClient webClient;
+```
+* `ClaudeApi`: Anthropic Claude API model integrator.
+* `apiKey`, `baseUrl`, `webClient`: Internal configuration and networking components.
+
+```java
+    public ClaudeApi(String apiKey, WebClient.Builder webClientBuilder) {
+        this.apiKey = apiKey;
+        this.baseUrl = "https://api.anthropic.com/v1";
+        this.webClient = webClientBuilder
+                .baseUrl(this.baseUrl)
+                .defaultHeader("x-api-key", this.apiKey)
+                .defaultHeader("anthropic-version", "2023-06-01")
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+```
+* `ClaudeApi(...)`: Constructor mapping x-api-key, required API version header, and building the web client.
+
+```java
     @Override
-    public Flux<LlmMessageChunk> streamChat(...) {
-        // Forms JSON requests containing "system", "messages", "stream": true, and "tools".
-        // Listens to Claude's event stream types:
-        // - "content_block_delta" with "text_delta" -> extracts text token.
-        // - "content_block_delta" with "input_json_delta" -> appends arguments json buffer.
-        // - "content_block_start" with "tool_use" -> captures tool call id and name.
-        // - "content_block_stop" -> yields the full LlmMessageChunk with tool attributes.
+    @SuppressWarnings("unchecked")
+    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+        Map<String, Object> requestBody = new HashMap<>();
+        requestBody.put("model", model != null ? model : "claude-3-5-sonnet-20241022");
+        requestBody.put("messages", messages);
+        requestBody.put("stream", true);
+        requestBody.put("max_tokens", 2048);
+        if (systemPrompt != null && !systemPrompt.isEmpty()) {
+            requestBody.put("system", systemPrompt);
+        }
+        if (temperature != null) {
+            requestBody.put("temperature", temperature);
+        }
+        if (tools != null && !tools.isEmpty()) {
+            requestBody.put("tools", tools);
+        }
+```
+* `streamChat(...)`: Invokes the Anthropic API.
+* `model`: Resolves to sonnet-3.5 by default.
+* `system`: Passed as a dedicated attribute rather than a message role.
+
+```java
+        StringBuilder toolCallId = new StringBuilder();
+        StringBuilder toolCallName = new StringBuilder();
+        StringBuilder toolCallArgs = new StringBuilder();
+```
+* `toolCallId`, `toolCallName`, `toolCallArgs`: Buffers to capture tool attributes from stream blocks.
+
+```java
+        return webClient.post()
+                .uri("/messages")
+                .bodyValue(requestBody)
+                .retrieve()
+                .bodyToFlux(String.class)
+                .filter(line -> line.startsWith("data: "))
+```
+* `post().uri("/messages")`: Dispatches POST request.
+* `filter(...)`: Filters standard Server-Sent Events headers.
+
+```java
+                .mapNotNull(line -> {
+                    try {
+                        String json = line.substring(6);
+                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+                        String type = (String) response.get("type");
+                        LlmMessageChunk chunk = new LlmMessageChunk();
+```
+* `type`: Inspects the event message type.
+* `LlmMessageChunk`: Instantiates output chunk envelope.
+
+```java
+                        if ("content_block_delta".equals(type)) {
+                            Map<String, Object> delta = (Map<String, Object>) response.get("delta");
+                            if (delta != null) {
+                                if ("text_delta".equals(delta.get("type"))) {
+                                    chunk.setContent((String) delta.get("text"));
+                                    return chunk;
+                                } else if ("input_json_delta".equals(delta.get("type"))) {
+                                    toolCallArgs.append((String) delta.get("partial_json"));
+                                }
+                            }
+```
+* `content_block_delta`: Receives text or tool arguments chunk.
+* `text_delta`: Emits standard text token.
+* `input_json_delta`: Accumulates streaming arguments JSON.
+
+```java
+                        } else if ("content_block_start".equals(type)) {
+                            Map<String, Object> contentBlock = (Map<String, Object>) response.get("content_block");
+                            if (contentBlock != null && "tool_use".equals(contentBlock.get("type"))) {
+                                toolCallId.append((String) contentBlock.get("id"));
+                                toolCallName.append((String) contentBlock.get("name"));
+                            }
+```
+* `content_block_start`: Start of a block. Captures the tool's ID and name.
+
+```java
+                        } else if ("content_block_stop".equals(type)) {
+                            if (toolCallName.length() > 0) {
+                                chunk.setToolCallId(toolCallId.toString());
+                                chunk.setToolCallName(toolCallName.toString());
+                                chunk.setToolCallArgs(toolCallArgs.toString());
+                                
+                                toolCallId.setLength(0);
+                                toolCallName.setLength(0);
+                                toolCallArgs.setLength(0);
+                                return chunk;
+                            }
+                        }
+                        return null;
+                    } catch (Exception e) {
+                        return null;
+                    }
+                })
+```
+* `content_block_stop`: Triggers when a block finishes. If a tool was being accumulated, maps builders, clears buffers for the next block, and returns the chunk.
+
+```java
+                .onErrorResume(e -> {
+                    log.error("Error streaming Claude response: {}", e.getMessage());
+                    LlmMessageChunk errChunk = new LlmMessageChunk();
+                    errChunk.setContent("Error getting AI response: " + e.getMessage());
+                    return Flux.just(errChunk);
+                });
     }
 }
 ```
+* `onErrorResume(...)`: Catch errors and return error details.
+
 
 ### `GeminiApi.java`
+
+Implements the `LlmApi` interface to route and parse Google Gemini stream contents.
+
 ```java
+package com.mutex.ai.service.llm;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Flux;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+@Slf4j
 public class GeminiApi implements LlmApi {
-    // ... Maps API key in URI query parameter, maps roles: user -> user, assistant -> model ...
+    private final String apiKey;
+    private final String baseUrl;
+    private final WebClient webClient;
+```
+* `GeminiApi`: Google Gemini model client.
+
+```java
+    public GeminiApi(String apiKey, WebClient.Builder webClientBuilder) {
+        this.apiKey = apiKey;
+        this.baseUrl = "https://generativelanguage.googleapis.com/v1beta";
+        this.webClient = webClientBuilder
+                .baseUrl(this.baseUrl)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+```
+* `GeminiApi(...)`: Constructor specifying base URL and setting JSON Content-Type.
+
+```java
     @Override
-    public Flux<LlmMessageChunk> streamChat(...) {
-        // Envelopes data into Gemini format. Posts to "/models/{model}:streamGenerateContent?key={key}".
-        // Listens to responses and extracts:
-        // - "candidates[0].content.parts[0].text" -> yields text tokens.
-        // - "candidates[0].content.parts[0].functionCall" -> parses name and serializes args parameters.
+    @SuppressWarnings("unchecked")
+    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+        Map<String, Object> requestBody = new HashMap<>();
+
+        if (systemPrompt != null && !systemPrompt.isEmpty()) {
+            Map<String, Object> systemInstruction = new HashMap<>();
+            Map<String, Object> parts = new HashMap<>();
+            parts.put("text", systemPrompt);
+            systemInstruction.put("parts", parts);
+            requestBody.put("systemInstruction", systemInstruction);
+        }
+```
+* `systemInstruction`: Maps the system prompt to Gemini's expected instruction schema.
+
+```java
+        List<Map<String, Object>> geminiMessages = new ArrayList<>();
+        for (Map<String, Object> msg : messages) {
+            Map<String, Object> parts = new HashMap<>();
+            if (msg.containsKey("content")) {
+                parts.put("text", msg.get("content"));
+            }
+            Map<String, Object> geminiMsg = new HashMap<>();
+            String role = "user".equals(msg.get("role")) ? "user" : "model";
+            geminiMsg.put("role", role);
+            geminiMsg.put("parts", List.of(parts));
+            geminiMessages.add(geminiMsg);
+        }
+        requestBody.put("contents", geminiMessages);
+```
+* `contents`: Maps roles from "user" to "user", and "assistant" to "model", passing them under a "parts" array.
+
+```java
+        if (temperature != null) {
+            Map<String, Object> generationConfig = new HashMap<>();
+            generationConfig.put("temperature", temperature);
+            requestBody.put("generationConfig", generationConfig);
+        }
+        if (tools != null && !tools.isEmpty()) {
+            requestBody.put("tools", tools);
+        }
+```
+* `generationConfig`: Encompasses constraints like temperature.
+* `tools`: Supplies tool definitions to the API.
+
+```java
+        String finalModel = model != null ? model : "gemini-1.5-pro-latest";
+        String uri = "/models/" + finalModel + ":streamGenerateContent?key=" + apiKey;
+```
+* `uri`: Gemini appends the API key as a query parameter rather than an Authorization header.
+
+```java
+        return webClient.post()
+                .uri(uri)
+                .bodyValue(requestBody)
+                .retrieve()
+                .bodyToFlux(String.class)
+                .filter(line -> line.startsWith("data: "))
+```
+* `post().uri(uri)`: Submits POST request.
+* `filter(...)`: Filters standard Server-Sent Events headers.
+
+```java
+                .mapNotNull(line -> {
+                    try {
+                        String json = line.substring(6);
+                        Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+                        List<Map<String, Object>> candidates = (List<Map<String, Object>>) response.get("candidates");
+```
+* `candidates`: Extracts output candidates list.
+
+```java
+                        if (candidates != null && !candidates.isEmpty()) {
+                            Map<String, Object> content = (Map<String, Object>) candidates.get(0).get("content");
+                            if (content != null) {
+                                List<Map<String, Object>> parts = (List<Map<String, Object>>) content.get("parts");
+                                if (parts != null && !parts.isEmpty()) {
+                                    Map<String, Object> part = parts.get(0);
+                                    LlmMessageChunk chunk = new LlmMessageChunk();
+                                    
+                                    if (part.containsKey("text")) {
+                                        chunk.setContent((String) part.get("text"));
+                                        return chunk;
+                                    } else if (part.containsKey("functionCall")) {
+                                        Map<String, Object> functionCall = (Map<String, Object>) part.get("functionCall");
+                                        chunk.setToolCallName((String) functionCall.get("name"));
+                                        Map<String, Object> args = (Map<String, Object>) functionCall.get("args");
+                                        chunk.setToolCallArgs(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(args));
+                                        return chunk;
+                                    }
+                                }
+                            }
+                        }
+                        return null;
+                    } catch (Exception e) {
+                        return null;
+                    }
+                })
+```
+* `part.containsKey("text")`: Emits standard text chunk if present.
+* `part.containsKey("functionCall")`: Reconstructs tool calls. Emits name and serialized arguments object in a single chunk.
+
+```java
+                .onErrorResume(e -> {
+                    log.error("Error streaming Gemini response: {}", e.getMessage());
+                    LlmMessageChunk errChunk = new LlmMessageChunk();
+                    errChunk.setContent("Error getting AI response: " + e.getMessage());
+                    return Flux.just(errChunk);
+                });
     }
 }
 ```
+* `onErrorResume(...)`: Catch errors and return error details.
+
 
 ### `McpClient.java`
+
+Handles lifecycle and communication with Model Context Protocol (MCP) servers using standard input/output.
+
 ```java
+package com.mutex.ai.service.mcp;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Mono;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+@Slf4j
 public class McpClient implements AutoCloseable {
-    // ... Starts stdio child process via ProcessBuilder ...
-    // ... Communicates asynchronously using JSON-RPC 2.0 payloads ...
-    // ... A reader thread reads stdout streams line-by-line ...
-    // - sendRequest(method, params): Sends JSON requests, registering callback sinks with 30s timeouts.
-    // - listTools(): Handshakes "tools/list" request.
-    // - callTool(name, arguments): Performs "tools/call" execution and yields the JSON results map.
+    private final ObjectMapper objectMapper;
+    private final String command;
+    private final List<String> args;
+    private final Map<String, String> env;
+
+    private Process process;
+    private BufferedReader in;
+    private BufferedWriter out;
+    private final AtomicInteger messageId = new AtomicInteger(1);
+    private final Map<Integer, MonoSinkWithTimeout> pendingRequests = new ConcurrentHashMap<>();
+```
+* `McpClient`: Exposes local subprocess tool calling mapping.
+* `messageId`: Incremental unique identifier for JSON-RPC requests.
+* `pendingRequests`: Registry linking message IDs to reactive `MonoSink` listeners.
+
+```java
+    private static class MonoSinkWithTimeout {
+        public final reactor.core.publisher.MonoSink<Map<String, Object>> sink;
+        public MonoSinkWithTimeout(reactor.core.publisher.MonoSink<Map<String, Object>> sink) {
+            this.sink = sink;
+        }
+    }
+```
+* `MonoSinkWithTimeout`: Holder class enclosing the reactive pipeline sink.
+
+```java
+    public McpClient(ObjectMapper objectMapper, String command, List<String> args, Map<String, String> env) {
+        this.objectMapper = objectMapper;
+        this.command = command;
+        this.args = args != null ? args : new ArrayList<>();
+        this.env = env != null ? env : new HashMap<>();
+    }
+```
+* `McpClient(...)`: Constructor caching command binaries, parameters, and environment overrides.
+
+```java
+    public Mono<Void> initialize() {
+        return Mono.fromCallable(() -> {
+            List<String> commandLine = new ArrayList<>();
+            commandLine.add(command);
+            commandLine.addAll(args);
+
+            ProcessBuilder pb = new ProcessBuilder(commandLine);
+            if (env != null && !env.isEmpty()) {
+                pb.environment().putAll(env);
+            }
+            pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+            
+            this.process = pb.start();
+            this.in = new BufferedReader(new InputStreamReader(process.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+            this.out = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), java.nio.charset.StandardCharsets.UTF_8));
+
+            Thread readerThread = new Thread(this::readLoop);
+            readerThread.setDaemon(true);
+            readerThread.start();
+            return null;
+        }).then(sendInitializeRequest());
+    }
+```
+* `initialize()`: Starts the child process, maps stdin/stdout streams, kicks off the asynchronous line reader thread, and executes the initialize handshake.
+
+```java
+    private void readLoop() {
+        try {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                try {
+                    Map<String, Object> response = objectMapper.readValue(line, new TypeReference<>() {});
+                    if (response.containsKey("id")) {
+                        Object idObj = response.get("id");
+                        if (idObj instanceof Integer || idObj instanceof String) {
+                            int id = idObj instanceof Integer ? (Integer) idObj : Integer.parseInt((String) idObj);
+                            MonoSinkWithTimeout pending = pendingRequests.remove(id);
+                            if (pending != null) {
+                                pending.sink.success(response);
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    log.warn("Failed to parse MCP response: {}", line, e);
+                }
+            }
+        } catch (IOException e) {
+            log.error("MCP reader thread stopped", e);
+        }
+    }
+```
+* `readLoop()`: Loops reading output lines from the subprocess. Matches incoming message IDs against the request map, and triggers success on the matching reactive sink.
+
+```java
+    private Mono<Map<String, Object>> sendRequest(String method, Map<String, Object> params) {
+        return Mono.<Map<String, Object>>create(sink -> {
+            int id = messageId.getAndIncrement();
+            pendingRequests.put(id, new MonoSinkWithTimeout(sink));
+            
+            Map<String, Object> request = new HashMap<>();
+            request.put("jsonrpc", "2.0");
+            request.put("id", id);
+            request.put("method", method);
+            if (params != null) request.put("params", params);
+
+            try {
+                String json = objectMapper.writeValueAsString(request);
+                out.write(json + "\n");
+                out.flush();
+            } catch (IOException e) {
+                pendingRequests.remove(id);
+                sink.error(e);
+            }
+        }).timeout(java.time.Duration.ofSeconds(30));
+    }
+```
+* `sendRequest(...)`: Serializes a JSON-RPC request and writes it to the subprocess input stream, enforcing a 30-second response timeout.
+
+```java
+    private Mono<Void> sendInitializeRequest() {
+        Map<String, Object> params = new HashMap<>();
+        params.put("protocolVersion", "2024-11-05");
+        params.put("capabilities", new HashMap<>());
+        params.put("clientInfo", Map.of("name", "mutex-backend", "version", "1.0.0"));
+
+        return sendRequest("initialize", params)
+                .flatMap(res -> sendRequest("notifications/initialized", null))
+                .then();
+    }
+```
+* `sendInitializeRequest()`: Performs MCP handshake by sending `initialize` and `notifications/initialized` requests.
+
+```java
+    public Mono<List<Map<String, Object>>> listTools() {
+        return sendRequest("tools/list", new HashMap<>())
+                .map(response -> {
+                    if (response.containsKey("result")) {
+                        Map<String, Object> result = (Map<String, Object>) response.get("result");
+                        if (result.containsKey("tools")) {
+                            return (List<Map<String, Object>>) result.get("tools");
+                        }
+                    }
+                    return new ArrayList<>();
+                });
+    }
+```
+* `listTools()`: Queries the MCP server for its list of available tools.
+
+```java
+    public Mono<Map<String, Object>> callTool(String name, Map<String, Object> arguments) {
+        Map<String, Object> params = new HashMap<>();
+        params.put("name", name);
+        params.put("arguments", arguments != null ? arguments : new HashMap<>());
+
+        return sendRequest("tools/call", params)
+                .map(response -> {
+                    if (response.containsKey("result")) {
+                        return (Map<String, Object>) response.get("result");
+                    }
+                    if (response.containsKey("error")) {
+                        throw new RuntimeException("MCP Tool Error: " + response.get("error"));
+                    }
+                    return new HashMap<>();
+                });
+    }
+```
+* `callTool(...)`: Invokes a specific tool on the MCP server with arguments.
+
+```java
+    @Override
+    public void close() {
+        if (process != null && process.isAlive()) {
+            process.destroy();
+        }
+    }
 }
 ```
+* `close()`: Cleans up resources by terminating the child process.
+
 
 ### `McpToolMapper.java`
+
+Maps generic Model Context Protocol tool schemas to specific provider schemas.
+
 ```java
+package com.mutex.ai.service.mcp;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
 public class McpToolMapper {
-    // Converts MCP parameters schemas mapping:
-    // - toOpenAiTools(): Maps parameter properties to OpenAI functions format.
-    // - toClaudeTools(): Formats parameter properties to "input_schema".
-    // - toGeminiTools(): Assembles functions declarations list inside a unified Gemini tools wrapper object.
+```
+* `McpToolMapper`: Utility class to format schema specifications.
+
+```java
+    public static List<Map<String, Object>> toOpenAiTools(List<Map<String, Object>> mcpTools) {
+        List<Map<String, Object>> openAiTools = new ArrayList<>();
+        if (mcpTools == null) return openAiTools;
+
+        for (Map<String, Object> tool : mcpTools) {
+            Map<String, Object> function = new HashMap<>();
+            function.put("name", tool.get("name"));
+            function.put("description", tool.get("description"));
+            function.put("parameters", tool.get("inputSchema"));
+
+            Map<String, Object> openAiTool = new HashMap<>();
+            openAiTool.put("type", "function");
+            openAiTool.put("function", function);
+
+            openAiTools.add(openAiTool);
+        }
+        return openAiTools;
+    }
+```
+* `toOpenAiTools(...)`: Maps MCP definitions into OpenAI-compliant `type: "function"` objects, translating the `inputSchema` to `parameters`.
+
+```java
+    public static List<Map<String, Object>> toClaudeTools(List<Map<String, Object>> mcpTools) {
+        List<Map<String, Object>> claudeTools = new ArrayList<>();
+        if (mcpTools == null) return claudeTools;
+
+        for (Map<String, Object> tool : mcpTools) {
+            Map<String, Object> claudeTool = new HashMap<>();
+            claudeTool.put("name", tool.get("name"));
+            claudeTool.put("description", tool.get("description"));
+            claudeTool.put("input_schema", tool.get("inputSchema"));
+
+            claudeTools.add(claudeTool);
+        }
+        return claudeTools;
+    }
+```
+* `toClaudeTools(...)`: Maps MCP tools to Claude's format, translating `inputSchema` to `input_schema`.
+
+```java
+    public static List<Map<String, Object>> toGeminiTools(List<Map<String, Object>> mcpTools) {
+        List<Map<String, Object>> functionDeclarations = new ArrayList<>();
+        if (mcpTools == null) return new ArrayList<>();
+
+        for (Map<String, Object> tool : mcpTools) {
+            Map<String, Object> function = new HashMap<>();
+            function.put("name", tool.get("name"));
+            function.put("description", tool.get("description"));
+            function.put("parameters", tool.get("inputSchema"));
+            functionDeclarations.add(function);
+        }
+
+        Map<String, Object> geminiTool = new HashMap<>();
+        geminiTool.put("functionDeclarations", functionDeclarations);
+        return List.of(geminiTool);
+    }
 }
 ```
+* `toGeminiTools(...)`: Maps MCP tools to Gemini's format by packing them under a `functionDeclarations` key.
 
 ---
 

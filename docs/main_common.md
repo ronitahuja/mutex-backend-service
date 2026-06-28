@@ -51,7 +51,7 @@ public class EncryptionUtil {
 
 ```java
     private SecretKeySpec getKey() {
-        byte[] keyBytes = encryptionKey.getBytes();
+        byte[] keyBytes = encryptionKey.getBytes(StandardCharsets.UTF_8);
         // Pad or truncate to 32 bytes for AES-256
         byte[] key = new byte[32];
         System.arraycopy(keyBytes, 0, key, 0, Math.min(keyBytes.length, 32));
@@ -76,7 +76,7 @@ public class EncryptionUtil {
             GCMParameterSpec parameterSpec = new GCMParameterSpec(GCM_TAG_LENGTH, iv);
             cipher.init(Cipher.ENCRYPT_MODE, getKey(), parameterSpec);
 
-            byte[] encrypted = cipher.doFinal(plainText.getBytes());
+            byte[] encrypted = cipher.doFinal(plainText.getBytes(StandardCharsets.UTF_8));
 ```
 *   Initializes the `Cipher` engine and executes the encryption.
 
@@ -109,7 +109,7 @@ public class EncryptionUtil {
             GCMParameterSpec parameterSpec = new GCMParameterSpec(GCM_TAG_LENGTH, iv);
             cipher.init(Cipher.DECRYPT_MODE, getKey(), parameterSpec);
 
-            return new String(cipher.doFinal(encrypted));
+            return new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8);
         } catch (Exception e) {
             throw new RuntimeException("Decryption failed", e);
         }
@@ -144,7 +144,7 @@ public class EmailUtil {
         log.info("===========================================");
         log.info("SENDING EMAIL TO: {}", to);
         log.info("SUBJECT: {}", subject);
-        log.info("BODY:\n{}", body);
+        log.debug("BODY:\n{}", body);
         log.info("===========================================");
 ```
 *   `sendEmail()`: A fully generic method. Any service in the application can use this to send emails without worrying about the underlying configuration.
