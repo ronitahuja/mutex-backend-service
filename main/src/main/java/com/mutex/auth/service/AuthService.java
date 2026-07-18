@@ -219,4 +219,47 @@ public class AuthService {
                     ));
         }
     }
+
+    public Mono<UserProfile> updateCurrentUser(String userId, String role, String name) {
+        if ("RECRUITER".equals(role)) {
+            return recruiterUserRepository.findById(userId)
+                    .switchIfEmpty(Mono.error(ApiException.notFound("User not found")))
+                    .flatMap(user -> {
+                        user.setName(name);
+                        user.setUpdatedAt(LocalDateTime.now());
+                        return recruiterUserRepository.save(user);
+                    })
+                    .map(user -> new RecruiterProfileResponse(
+                            user.getId(),
+                            user.getCompanyEmail(),
+                            user.getName(),
+                            user.getCompanyName(),
+                            user.getCompanyWebsite(),
+                            user.getRole().name(),
+                            user.isEmailVerified()
+                    ));
+        }
+        if ("PRACTICE".equals(role)) {
+            return practiceUserRepository.findById(userId)
+                    .switchIfEmpty(Mono.error(ApiException.notFound("User not found")))
+                    .flatMap(user -> {
+                        user.setName(name);
+                        user.setUpdatedAt(LocalDateTime.now());
+                        return practiceUserRepository.save(user);
+                    })
+                    .map(user -> new PracticeProfileResponse(
+                            user.getId(),
+                            user.getEmail(),
+                            user.getName(),
+                            user.getCollege(),
+                            user.getDob(),
+                            user.getPassoutYear(),
+                            user.getCurrentCompany(),
+                            user.getLinkedinProfile(),
+                            user.getRole().name(),
+                            user.isEmailVerified()
+                    ));
+        }
+        return Mono.error(ApiException.forbidden("Profile updates are not available for this role"));
+    }
 }

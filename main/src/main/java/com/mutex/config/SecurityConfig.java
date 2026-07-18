@@ -31,6 +31,7 @@ public class SecurityConfig {
                         // Allow ALL OPTIONS preflight requests (CORS)
                         .pathMatchers(org.springframework.http.HttpMethod.OPTIONS, "/**").permitAll()
                         // Public routes
+                        .pathMatchers("/api/auth/me").authenticated()
                         .pathMatchers("/api/auth/**").permitAll()
                         .pathMatchers("/api/public/**").permitAll()
                         .pathMatchers("/api/admin/auth/login").permitAll()

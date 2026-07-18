@@ -101,4 +101,18 @@ public class AuthController {
         return authService.getCurrentUser(userId, role)
                 .map(user -> ApiResponse.success(user));
     }
+
+    @PutMapping("/me")
+    @Operation(summary = "Update current user profile", security = @SecurityRequirement(name = "Bearer Authentication"))
+    public Mono<ApiResponse<UserProfile>> updateCurrentUser(
+            Authentication authentication,
+            @Valid @RequestBody UpdateProfileRequest request) {
+        String userId = authentication.getName();
+        String role = authentication.getAuthorities().stream()
+                .findFirst()
+                .map(a -> a.getAuthority().replace("ROLE_", ""))
+                .orElse("PRACTICE");
+        return authService.updateCurrentUser(userId, role, request.name())
+                .map(user -> ApiResponse.success("Profile updated", user));
+    }
 }
