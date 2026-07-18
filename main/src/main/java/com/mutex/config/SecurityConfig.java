@@ -37,7 +37,7 @@ public class SecurityConfig {
                         .pathMatchers("/api/tenant-admin/public/**").permitAll()
                         .pathMatchers("/ws/**").permitAll()
                         .pathMatchers("/swagger-ui/**", "/v3/api-docs/**", "/webjars/**").permitAll()
-                        .pathMatchers("/actuator/health").permitAll()
+                        .pathMatchers("/actuator/health", "/health").permitAll()
                         // Admin routes require ADMIN role
                         .pathMatchers("/api/admin/**").hasRole("ADMIN")
                         // Tenant Admin routes

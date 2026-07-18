@@ -4,6 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import java.util.List;
 
 @Data
 @Builder
@@ -15,6 +16,14 @@ public class TestCase {
     private String type; // http, file_exists, command
     private String method;
     private String endpoint;
+    private String payloadType;
+    private String payload;
+    private String expectedOutputType;
+    private String expectedOutputMatchType;
+    private String expectedOutput;
+    private List<Param> queryParams;
+    private List<Param> requestParams;
+
     private Object body;
     private Integer expectedStatus;
     private String expectedBodyContains;

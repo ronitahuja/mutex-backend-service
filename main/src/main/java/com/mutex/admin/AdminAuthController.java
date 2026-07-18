@@ -107,6 +107,40 @@ public class AdminAuthController {
                 .thenReturn(ApiResponse.success("Admin removed", null));
     }
 
+    // ── PUT /api/admin/auth/users/{id}  (update admin) ───────────────────────
+    @PutMapping("/users/{id}")
+    public Mono<ApiResponse<AdminUser>> updateAdmin(
+            @PathVariable String id,
+            @RequestBody UpdateAdminRequest req,
+            @AuthenticationPrincipal String requesterId) {
+        return adminUserRepository.findById(id)
+                .switchIfEmpty(Mono.error(ApiException.notFound("Admin not found")))
+                .flatMap(admin -> {
+                    if (req.name() != null) admin.setName(req.name());
+                    if (req.email() != null && !req.email().equals(admin.getEmail())) {
+                        return adminUserRepository.findByEmail(req.email())
+                                .flatMap(existing -> Mono.<AdminUser>error(
+                                        ApiException.conflict("Email already in use")))
+                                .switchIfEmpty(Mono.defer(() -> {
+                                    admin.setEmail(req.email());
+                                    if (req.password() != null && !req.password().isBlank()) {
+                                        admin.setPasswordHash(passwordEncoder.encode(req.password()));
+                                    }
+                                    return adminUserRepository.save(admin);
+                                }));
+                    } else {
+                        if (req.password() != null && !req.password().isBlank()) {
+                            admin.setPasswordHash(passwordEncoder.encode(req.password()));
+                        }
+                        return adminUserRepository.save(admin);
+                    }
+                })
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Admin updated", saved);
+                });
+    }
+
     // ── DTOs ──────────────────────────────────────────────────────────────────
     public record LoginRequest(String email, String password) {
     }
@@ -115,5 +149,8 @@ public class AdminAuthController {
     }
 
     public record CreateAdminRequest(String email, String password, String name) {
+    }
+
+    public record UpdateAdminRequest(String email, String password, String name) {
     }
 }

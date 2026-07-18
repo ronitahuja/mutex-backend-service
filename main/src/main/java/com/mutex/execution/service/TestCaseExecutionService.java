@@ -133,18 +133,32 @@ public class TestCaseExecutionService {
         long start = System.currentTimeMillis();
         String method = testCase.getMethod() != null ? testCase.getMethod() : "GET";
         String url = testCase.getEndpoint();
+        
+        // Append queryParams
+        if (testCase.getQueryParams() != null && !testCase.getQueryParams().isEmpty()) {
+            StringBuilder qs = new StringBuilder(url.contains("?") ? "&" : "?");
+            for (com.mutex.execution.model.Param p : testCase.getQueryParams()) {
+                qs.append(p.getKey()).append("=").append(p.getValue()).append("&");
+            }
+            url += qs.substring(0, qs.length() - 1);
+        }
 
         // Build curl command to execute INSIDE the container
-        StringBuilder curlCmd = new StringBuilder("curl -s -w \"\\nHTTP_STATUS:%{http_code}\" -X ")
+        StringBuilder curlCmd = new StringBuilder("curl -s -w \"\nHTTP_STATUS:%{http_code}\" -X ")
                 .append(method).append(" ");
+                
+        // Append requestParams (as form data)
+        if (testCase.getRequestParams() != null && !testCase.getRequestParams().isEmpty()) {
+            for (com.mutex.execution.model.Param p : testCase.getRequestParams()) {
+                curlCmd.append("-F '").append(p.getKey()).append("=").append(p.getValue().replace("'", "'\''")).append("' ");
+            }
+        }
 
-        Object rawBody = testCase.getBody();
-        String bodyStr = rawBody instanceof String ? (String) rawBody : (rawBody != null ? rawBody.toString() : "");
-
-        if (!bodyStr.trim().isEmpty()) {
-            // Escape single quotes for bash
-            String safeBody = bodyStr.replace("'", "'\\''");
-            curlCmd.append("-H 'Content-Type: application/json' -d '").append(safeBody).append("' ");
+        String payload = testCase.getPayload();
+        if (payload != null && !payload.trim().isEmpty() && List.of("POST", "PUT", "PATCH").contains(method.toUpperCase())) {
+            String safeBody = payload.replace("'", "'\''");
+            String contentType = "application/json".equals(testCase.getPayloadType()) || "json".equals(testCase.getPayloadType()) ? "application/json" : "text/plain";
+            curlCmd.append("-H 'Content-Type: ").append(contentType).append("' -d '").append(safeBody).append("' ");
         }
         curlCmd.append("'").append(url).append("'");
 
@@ -170,8 +184,18 @@ public class TestCaseExecutionService {
                     }
 
                     boolean statusOk = testCase.getExpectedStatus() == null || statusCode == testCase.getExpectedStatus();
-                    boolean bodyOk = testCase.getExpectedBodyContains() == null || testCase.getExpectedBodyContains().trim().isEmpty() ||
-                            body.contains(testCase.getExpectedBodyContains());
+                    
+                    String expected = testCase.getExpectedOutput() != null && !testCase.getExpectedOutput().trim().isEmpty() ? testCase.getExpectedOutput().trim() : 
+                                     (testCase.getExpectedBodyContains() != null ? testCase.getExpectedBodyContains().trim() : "");
+                                     
+                    boolean bodyOk = true;
+                    if (!expected.isEmpty()) {
+                        if ("exact".equals(testCase.getExpectedOutputMatchType())) {
+                            bodyOk = body.trim().equals(expected);
+                        } else {
+                            bodyOk = body.contains(expected);
+                        }
+                    }
 
                     boolean passed = statusOk && bodyOk;
                     String msg = passed ? "Test passed" :

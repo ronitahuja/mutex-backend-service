@@ -1,0 +1,49 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: mutex-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - mutex-net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: mutex-kafka
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - mutex-net
+
+  redis:
+    image: redis:alpine
+    container_name: mutex-redis
+    networks:
+      - mutex-net
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mutex-backend
+    depends_on:
+      - kafka
+      - redis
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - mutex-net
+
+networks:
+  mutex-net:
+    driver: bridge

@@ -287,6 +287,57 @@ public class AdminController {
                 });
     }
 
+    @PutMapping(value = "/tenant-admins/{id}", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Mono<ApiResponse<TenantUser>> updateTenantAdmin(
+            @PathVariable String id,
+            @RequestPart("email") org.springframework.http.codec.multipart.FormFieldPart emailPart,
+            @RequestPart("phone") org.springframework.http.codec.multipart.FormFieldPart phonePart,
+            @RequestPart("companyName") org.springframework.http.codec.multipart.FormFieldPart companyNamePart,
+            @RequestPart(value = "file", required = false) org.springframework.http.codec.multipart.FilePart filePart) {
+
+        String email = emailPart.value();
+        String phone = phonePart.value();
+        String companyName = companyNamePart.value();
+
+        return tenantUserRepository.findById(id)
+                .switchIfEmpty(Mono.error(ApiException.notFound("Tenant Admin not found")))
+                .flatMap(tenant -> {
+                    tenant.setPhone(phone);
+                    tenant.setCompanyName(companyName);
+
+                    Mono<TenantUser> updateLogic = Mono.just(tenant);
+
+                    // Update email if changed
+                    if (!email.equals(tenant.getEmail())) {
+                        updateLogic = tenantUserRepository.existsByEmail(email)
+                                .flatMap(exists -> {
+                                    if (exists) return Mono.error(ApiException.conflict("Email already in use"));
+                                    tenant.setEmail(email);
+                                    return Mono.just(tenant);
+                                });
+                    }
+
+                    // Update logo if provided
+                    if (filePart != null) {
+                        String originalFilename = filePart.filename();
+                        String extension = originalFilename.contains(".") ? originalFilename.substring(originalFilename.lastIndexOf(".")) : "";
+                        updateLogic = updateLogic.flatMap(t -> 
+                                localStorageService.saveLogo(id, filePart, extension)
+                                        .map(logoKey -> {
+                                            t.setCompanyLogoKey(logoKey);
+                                            return t;
+                                        })
+                        );
+                    }
+
+                    return updateLogic.flatMap(tenantUserRepository::save);
+                })
+                .map(saved -> {
+                    saved.setPasswordHash(null);
+                    return ApiResponse.success("Tenant Admin updated", saved);
+                });
+    }
+
     public record CreateRecruiterRequest(
             String name, String companyEmail, String password,
             String companyName, String companyWebsite) {

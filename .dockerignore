@@ -1,0 +1,6 @@
+main/target/
+.git/
+.idea/
+*.md
+docs/
+.env
