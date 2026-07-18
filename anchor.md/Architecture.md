@@ -395,6 +395,14 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 
 `WebConfig` exposes public logo resources under `/api/public/logos/**`. ZIP reads/rewrites and filesystem access are blocking work; they must be bounded and path-normalized. Some current paths still perform blocking operations in reactive flows or swallow low-level exceptions.
 
+### Frontend product-identity boundary
+
+- Mutex application branding is owned by the sibling `mutex-web-service`, not this backend.
+- The canonical product source is frontend `src/assets/logo.png`; its browser title is `Mutex — Real-world coding, proven talent`, while its installed/application name is `Mutex`.
+- Frontend browser icons are generated into its `public/` directory as dedicated PNG, ICO, Apple touch, and web-manifest assets. This backend does not serve or transform those files.
+- `/api/public/logos/**` exposes tenant-uploaded organization logos only. Never use tenant logo storage, backend static-resource mapping, or an API response as a workaround for a browser favicon cache issue.
+- During the latest verification, the frontend dev server returned the correct generated Mutex icon bytes but the user's browser continued showing an older cached favicon. That client-cache observation is deferred and requires no backend change.
+
 ## 15. Configuration contract
 
 Configuration sources, in precedence order, are environment variables and `application.properties` defaults. Important names include:

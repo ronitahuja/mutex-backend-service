@@ -396,6 +396,8 @@ Before changing a route, method, body, response, role, stream format, or status:
 7. Update all affected anchors.
 8. Run backend compile/tests and frontend type/build checks.
 
+Browser identity is outside the backend API contract: the sibling frontend owns the canonical Mutex logo, document title, favicon/ICO/touch icons, and web manifest. Backend public-logo routes are exclusively for tenant organization assets. Do not add a backend favicon/static-brand endpoint or change CORS/security/storage to work around browser icon caching.
+
 Known drift is listed in `Architecture.md` and `Memory.md`; do not add new drift.
 
 ## 28. Definition of a correctly designed backend change

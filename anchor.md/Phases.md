@@ -313,6 +313,11 @@ Work items:
 - Update frontend route protection and service typings.
 - Generate/validate an OpenAPI-based contract where practical.
 
+Documented boundary already established:
+
+- Mutex document title, favicon/ICO/touch icons, manifest, and canonical product logo remain frontend-owned static assets; tenant-logo APIs are a separate backend concern.
+- The user's stale browser favicon observation does not require a backend endpoint or runtime/configuration change.
+
 Gate:
 
 - Every frontend service call maps to an implemented documented backend contract and is covered by a smoke/contract test.

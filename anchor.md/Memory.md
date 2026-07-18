@@ -106,7 +106,10 @@ Do not re-add a backend service to the development Compose file. Do not stop/rem
 - `/api/auth/me` remains an authenticated exact matcher before the broad public `/api/auth/**` matcher.
 - Tenant profile output is sanitized and must never expose `passwordHash`.
 - Anchor files are being converted into detailed durable manuals so future sessions retain implementation, design, and risk context.
-- The prior pushed backend commit before this documentation pass was `7b75572`.
+- The sibling frontend now uses the descriptive document title `Mutex — Real-world coding, proven talent` and generates its PNG/ICO/touch/manifest icon set only from frontend `src/assets/logo.png`.
+- The frontend live server returned byte-verified generated icon files, but the user's target browser continued showing a stale favicon; the user chose to defer further cache investigation.
+- Product browser identity is frontend-owned. Do not add backend favicon routes, change backend ports/CORS, or reuse tenant-logo storage to address that client-cache behavior.
+- The backend source/runtime remains unchanged by the browser-identity work; this handoff updates documentation only.
 
 ## 6. API facts future work must remember
 
@@ -229,6 +232,7 @@ Highest-priority production work is to close these boundaries before adding more
 - Terminal/preview: `terminal/**`, Docker configuration, frontend terminal/preview clients.
 - AI: `ai/**`, encrypted recruiter settings, frontend copilot.
 - Runtime: root `run.sh`, root Compose, `main/compose.yaml`, `application.properties`.
+- Product logo/title/favicon/manifest: sibling frontend `index.html`, `public/`, `scripts/generate-favicon.mjs`, and frontend anchors. Backend `/api/public/logos/**` remains tenant-logo-only.
 
 ## 14. Safe completion checklist for future backend jobs
 

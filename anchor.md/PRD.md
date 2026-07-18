@@ -309,6 +309,7 @@ A short-lived, purpose-limited identity that can complete tenant setup but canno
 - No public response includes password hashes, OTPs, JWT/encryption secrets, raw LLM credentials, internal container identifiers, or unsafe storage paths.
 - Changes are checked against `mutex-web-service` before merge.
 - Route, method, body, response, role, and token transport must match actual browser capabilities.
+- Mutex product branding, browser title, favicon, touch icons, and installed-app manifest are frontend-owned static concerns. The backend must not introduce a competing product-logo endpoint; `/api/public/logos/**` is only for tenant-uploaded organization logos.
 
 ## 22. Security and privacy non-functional requirements
 

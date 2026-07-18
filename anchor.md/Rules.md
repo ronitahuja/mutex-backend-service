@@ -259,6 +259,7 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 - Keep exact route/file/config names and audit date.
 - Keep known debt visible until verified fixed.
 - Update frontend anchors too when its consumer or behavior changes.
+- Keep product browser identity in the frontend repository. Do not add a backend favicon route, repurpose tenant-logo storage, or change backend runtime/security configuration to address a browser favicon cache issue.
 
 ## 24. Absolute prohibitions
 
