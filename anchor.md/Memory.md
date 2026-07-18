@@ -1,65 +1,254 @@
-# Backend Memory
+# Backend Working Memory and Future Handoff
 
-> **Critical directive:** Read every file in this `anchor.md/` directory at the start of each backend session. Use this file as the handoff summary and the other files as the architecture, design, product, roadmap, and rule contracts. After every completed task, update **Current Progress**, **Next Steps**, **Known Issues**, and **Last Updated**, plus any other affected anchor document.
+This is the first file to read when beginning work in `mutex-backend-service`. It preserves the current operating context, recent decisions, verified behavior, unresolved risks, and the exact checks a future session should perform. It contains no secret values.
 
-## Project Context
+## 1. Mandatory startup routine for every future task
 
-- **Project**: Mutex backend for the B2B/B2C vibecoding interview platform.
-- **Active branch**: `main`.
-- **Stack**: Java 21, Spring Boot 3.3.5, WebFlux, reactive MongoDB, reactive Redis, Kafka, WebSockets, and Docker Java SDK.
-- **Architecture**: Reactive APIs and repositories, stateless JWT authentication, dynamic isolated execution containers, and a multi-LLM factory.
-- **Repository layout**: The Spring Boot Maven project is in `main/`; infrastructure and the primary startup script are at the service root.
+1. Read all six files in `anchor.md/`: `Memory.md`, `Rules.md`, `Architecture.md`, `Design.md`, `PRD.md`, and `Phases.md`.
+2. Read `/Users/ronit/Startup/Mutex/.agents/AGENTS.md` for workspace-level instructions.
+3. Read the sibling frontend anchors when an API, role, profile, route, streaming channel, Docker workflow, or visual state is involved.
+4. Run `git status --short` in both repositories before editing. Preserve unrelated user changes.
+5. Inspect the actual code being changed; anchors are a map, not a substitute for source verification.
+6. Search frontend consumers before modifying any public backend contract.
+7. Do not read out or copy `.env` secret values into output, docs, tests, or source.
+8. Use `./run.sh` for the normal local backend workflow unless the task is a focused compile/test.
 
-## Current Local Development Workflow
+## 2. Current repository and runtime snapshot
 
-- Run the backend from `mutex-backend-service` with `./run.sh`.
-- `run.sh` loads backend variables from the root `.env`, requires `MONGODB_URI`, creates the shared `redis_data` volume when needed, and starts or reuses the infrastructure containers.
-- The Spring Boot backend is **not** a Compose service. It runs directly on the laptop with `main/mvnw spring-boot:run` and listens on port `8080` by default.
-- Docker runs only the shared infrastructure services: `zookeeper`, `kafka`, and `redis`.
-- The local backend connects to Redis at `localhost:6379` and Kafka at `localhost:9092`. Kafka containers use the internal broker address `kafka:29092`.
-- MongoDB uses the Atlas URI from `.env`; the development Compose stack does not start a MongoDB container.
-- Shared infrastructure uses Compose project/network name `shared-infrastructure`. Redis data persists in the external named volume `redis_data`.
-- Spring Boot's automatic Compose lifecycle is disabled for this workflow. `main/compose.yaml` points to the root infrastructure definition for consistency, but `run.sh` owns startup.
-- Stopping the local backend does not intentionally tear down the shared infrastructure containers; they are reused on the next run.
+- Repository: `/Users/ronit/Startup/Mutex/mutex-backend-service`.
+- Application: `main/`, Java 21, Spring Boot 3.3.5 WebFlux.
+- Default port: `8080`.
+- Canonical startup: service-root `./run.sh`.
+- Backend runs locally on the laptop, not in Compose.
+- Compose runs only Redis, Kafka, and ZooKeeper using project/network `shared-infrastructure`.
+- MongoDB is external and requires `MONGODB_URI`.
+- Redis is exposed on `localhost:6379`, database `0`.
+- Kafka is exposed to the laptop on `localhost:9092`; broker traffic inside Compose uses `kafka:29092`.
+- The local JVM needs Docker socket access because terminal/test execution creates dynamic containers.
+- Shared infrastructure remains up after Ctrl+C and is reused.
+- If port 8080 is occupied, inspect the listener and stop only the identified stale Mutex backend process. Do not edit the server port as a workaround.
 
-## Startup and Troubleshooting
+## 3. Why `run.sh` exists and what must remain true
 
-```bash
-cd /Users/ronit/Startup/Mutex/mutex-backend-service
-./run.sh
-```
+The user explicitly wants one command that starts dependencies in containers and the backend on the laptop.
 
-- If port `8080` is occupied, first inspect it with `lsof -nP -iTCP:8080 -sTCP:LISTEN`.
-- If it is a stale Mutex Java process, stop that process and rerun `./run.sh`. Do not change `run.sh` or silently select another backend port just to work around a stale process; the frontend expects port `8080`.
-- Never kill an unrelated process merely because it owns the port. Identify it before stopping it.
-- Do not reintroduce the backend service into `docker-compose.yml` unless the user explicitly requests a return to containerized backend development.
-- Never record `.env` values, API keys, database credentials, or JWT secrets in anchor documentation or logs.
+`run.sh` currently:
 
-## Current Progress
+- resolves its own directory, so it is safe from other working directories;
+- validates Docker CLI, Compose, daemon availability, Compose definition, and Maven wrapper;
+- parses root `.env` without `eval`;
+- fails clearly when `MONGODB_URI` is absent;
+- creates/reuses the external `redis_data` volume;
+- starts or reuses Redis/Kafka/ZooKeeper and restarts unhealthy containers;
+- exports localhost Redis/Kafka values and disables Spring Compose lifecycle;
+- uses `exec` to run `./mvnw spring-boot:run` from `main/`.
 
-- Reworked local development so Redis, Kafka, and ZooKeeper run in Docker while Spring Boot runs locally.
-- Added host-accessible Redis/Kafka ports, dual Kafka listeners, dependency health checks, and persistent Redis storage.
-- Made `run.sh` executable and responsible for environment loading, shared infrastructure readiness, and local Maven startup.
-- Connected `main/compose.yaml` to the canonical root infrastructure definition and made MongoDB configuration require `MONGODB_URI`.
-- Verified the workflow with healthy infrastructure containers and a local Java `MainApplication` listening on port `8080`.
-- Refreshed every document under both services' `anchor.md/` directories with current architecture, requirements, rules, roadmap, and startup context.
-- Added authenticated display-name updates for learner/recruiter accounts at `PUT /api/auth/me` and tenant-admin accounts at `PUT /api/tenant-admin/me`; admin self-editing continues through the existing admin update API.
-- Added trimmed 2–120 character name validation, role-aware reactive repository updates, sanitized responses, and an exact authenticated security rule for `/api/auth/me` before the public auth wildcard.
-- Verified Java compilation with `./mvnw -q -DskipTests compile`.
+Do not re-add a backend service to the development Compose file. Do not stop/remove shared infrastructure automatically when the local JVM exits.
 
-## Next Steps
+## 4. Current delivered capability map
 
-- Preserve and verify this startup model when changing Compose, environment, or backend boot configuration.
-- Complete test execution integration.
-- Implement real-time code synchronization.
-- Build the analytics dashboard.
-- Keep compact profile editing limited to display name until a separately designed email/password verification flow is implemented.
+### Authentication and identity
 
-## Known Issues
+- Practice learner signup, login, email verification, and OTP resend.
+- Recruiter login.
+- Tenant-admin login.
+- Candidate OTP issuance and candidate login.
+- JWT Bearer authentication through a custom WebFlux filter.
+- Role-based route matchers for admin, tenant admin, recruiter, practice, and candidate domains.
+- Current-profile reads.
+- Display-name updates for practice/recruiter through `/api/auth/me` and tenant admin through `/api/tenant-admin/me`.
+- Admin-user management and admin profile retrieval.
 
-- A second `./run.sh` invocation fails if an earlier local backend is still listening on port `8080`; stop the stale backend process rather than changing the startup workflow.
-- The current Maven test suite does not pass in this local environment: Mockito inline mocking cannot self-attach to the Oracle JDK 21 VM, and `MainApplicationTests` requires a valid MongoDB URI. These are test-environment failures; production compilation succeeds.
+### Practice experience
 
-## Last Updated
+- Active template listing/detail.
+- Project-session creation and listing.
+- Owned session detail, file read/write, tree, ZIP download, timer persistence, and submit.
+- Test execution endpoint.
+- Docker-backed terminal and preview foundations.
+- AI chat history/message/index foundations.
+
+### Recruiter experience
+
+- Owned project creation, generation, listing, detail, update, deletion.
+- Existing-project ZIP upload and archive file editing.
+- Test-case update/delete.
+- Candidate sharing/access list/revocation.
+- Provider model fetch and per-candidate/project LLM settings.
+- Recording upload/view/list/finalization endpoints.
+- Terminal approval notifications and interview chat foundations.
+
+### Tenant and platform administration
+
+- Tenant self-profile, recruiter list/create/delete, and onboarding completion.
+- Platform-admin login and admin-user CRUD.
+- Admin project/template CRUD, ZIP/file management, AI generation, activation toggle, and tests.
+- Platform recruiter and tenant-admin management, including tenant-logo multipart handling.
+
+### Infrastructure/integrations
+
+- Reactive MongoDB and Redis.
+- OTP and code-index data in Redis.
+- Kafka broker/topic configuration.
+- Spring Mail.
+- Local ZIP/logo/recording storage.
+- Docker Java container lifecycle.
+- OpenAI/Claude/Gemini adapter structure and MCP foundation.
+- REST, SSE, terminal WebSocket, screen/WebRTC signalling relay, and preview proxy transports.
+
+## 5. Recent work and decisions to preserve
+
+- The local development model was changed from full `docker compose up` to a local JVM plus dependency-only containers.
+- The backend service was removed from the development Compose stack.
+- `run.sh` became the canonical orchestrator and was hardened to reuse healthy shared services.
+- A previous port-8080 conflict was treated correctly as a stale-process issue; configuration was not changed to hide it.
+- Profile display-name updates were added to support the frontend account menu/edit-profile modal.
+- `/api/auth/me` remains an authenticated exact matcher before the broad public `/api/auth/**` matcher.
+- Tenant profile output is sanitized and must never expose `passwordHash`.
+- Anchor files are being converted into detailed durable manuals so future sessions retain implementation, design, and risk context.
+- The prior pushed backend commit before this documentation pass was `7b75572`.
+
+## 6. API facts future work must remember
+
+- Local API base: `http://localhost:8080`.
+- Standard auth transport: `Authorization: Bearer <token>`.
+- AI streaming is `POST /api/chat/{projectId}/message` with SSE, not `GET /stream`.
+- Recruiter ZIP upload requires an existing ID: `POST /api/recruiter/projects/{projectId}/upload`.
+- Recruiter LLM-setting save uses `POST /api/recruiter/projects/{projectId}/settings/llm/{email}`.
+- There is no recruiter-signup endpoint under `/api/auth/signup/recruiter`.
+- There is no backend implementation for the frontend's current archive/share-link/project-level-LLM-settings helpers.
+- The native browser `EventSource` client cannot attach the Bearer header required by protected terminal-notification SSE.
+- `/api/templates` currently falls through to authentication despite public-template semantics.
+- Recording upload/upload-url/complete routes have special authenticated matcher exceptions before the recruiter wildcard.
+
+## 7. Persistence facts future work must remember
+
+- Main collections: `admin_users`, `practice_users`, `recruiter_users`, `tenant_users`, `projects`, `project_sessions`, `terminal_sessions`, `project_access`, `video_recordings`, `user_llm_settings`, chat sessions, and interview chats.
+- Soft deletion/filtering commonly uses integer `active`.
+- Recruiter ownership is `Project.ownerId`.
+- Tenant/recruiter relationship is `RecruiterUser.tenantId`.
+- Practice session ownership is `ProjectSession.userId`.
+- Docker/container data belongs in `TerminalSession`, not `ProjectSession`.
+- `ProjectSession` holds archive/project/test/timer/LLM snapshot state and submission status.
+- `projectS3Key` is a legacy name; data currently comes from `LocalStorageService`.
+- LLM API/secret values are stored encrypted; responses must never return decrypted values.
+
+## 8. Docker/session facts future work must remember
+
+- Execution containers use `/workspace`, TTY, attached streams, bridge network, memory limit, CPU quota, and random host mappings for ports 3000, 5173, 8080, and 4200.
+- Prebuilt template images are treated differently from archive-extracted generic images.
+- Scheduled cleanup runs every five minutes and expires idle sessions using configured minutes.
+- Compose infrastructure and dynamic execution containers are separate ownership domains.
+- `docker.network-mode=none` may exist as a property, but current container creation explicitly uses `bridge`; do not claim network isolation.
+- The command allowlist includes powerful tools and `rm`; command approval is not a real sandbox.
+- Preview forwarding resolves a mapped host port from the active terminal container.
+
+## 9. Verification baseline
+
+- `cd main && ./mvnw -q -DskipTests compile` passed in the 2026-07 audit.
+- Existing test classes cover application context, terminal WebSocket handler, and Docker terminal service.
+- `./mvnw test` is not currently green in the audited environment:
+  - Mockito inline/Byte Buddy cannot self-attach on the Oracle JDK 21 setup.
+  - The context test can fail with absent/invalid `MONGODB_URI`.
+- Treat compile success as only a syntax/wiring signal, not proof of authorization or integration correctness.
+- For API work, test happy, invalid, unauthenticated, wrong-role, wrong-owner, inactive, and downstream-failure paths.
+- For WebSocket/SSE/preview work, test handshake authentication, ownership, cancellation, reconnect, and cleanup.
+- For Docker work, test partial failure cleanup and verify no orphan container remains.
+
+## 10. Critical unresolved security issues
+
+These must be carried into every relevant task and must never be described as completed behavior:
+
+1. `/ws/**` is permitted and terminal/screen handlers do not validate the frontend's token query parameter.
+2. Terminal WebSocket does not reliably bind the socket principal to project/session ownership.
+3. Screen signalling accepts identity/routing values without verified authentication and ownership.
+4. WebSocket CORS/origin handling is wildcard-based.
+5. Preview proxy has an ownership/role TODO and can resolve an active terminal session without a complete authorization gate.
+6. JWT and encryption configuration include hardcoded development fallbacks that are unsafe for deployment.
+7. Interview chat does not have clearly centralized project/candidate authorization beyond generic authentication.
+
+Highest-priority production work is to close these boundaries before adding more terminal/screen/preview functionality.
+
+## 11. Other known technical debt
+
+### Cross-service contract drift
+
+- Frontend recruiter signup helper has no route.
+- Frontend AI stream method/path differs from backend.
+- Frontend AI request typing differs between normal and streaming calls.
+- Frontend project-level LLM settings routes do not exist.
+- Frontend recruiter upload, archive, share-link, and settings methods do not match backend routes/methods.
+- Terminal-notification SSE token transport is incompatible with native `EventSource`.
+
+### Reactive and integration debt
+
+- Blocking ZIP/filesystem/Docker operations are not uniformly isolated on bounded elastic.
+- Some service code uses `.block()`, latches, or manual `.subscribe()`.
+- Local storage sometimes swallows exceptions or uses provider-specific legacy naming.
+- Kafka topics exist, but no active producer/consumer business pipeline was found.
+- MCP/context/tool response behavior is partial and contains TODO/null paths.
+- Provider endpoint/credential and tool execution hardening needs deeper threat review.
+
+### Model/API debt
+
+- `UserRole` does not enumerate every role string used in tokens/security.
+- API response/error shapes and delete statuses are not completely uniform.
+- Public template naming and actual security differ.
+- Chat/recording growth and retention need explicit bounds.
+- ZIP/file/recording size and expansion constraints need full audit.
+- `DockerTerminalService.java.patch` is a stray artifact next to source and should be handled in a dedicated cleanup, not casually deleted during unrelated work.
+
+### Test/operations debt
+
+- Repair JDK 21 Mockito test compatibility.
+- Make context tests independent of live/valid Atlas configuration.
+- Add controller/security tests for every role and owner boundary.
+- Add authenticated WebSocket/preview tests after security repair.
+- Improve readiness/metrics and cleanup observability.
+
+## 12. Next recommended priorities
+
+1. Authenticate WebSocket handshakes and enforce terminal/screen project ownership.
+2. Enforce preview-proxy ownership and port allowlists.
+3. Remove deployable fallback secrets and validate required secret configuration at startup.
+4. Align frontend/backend API contracts, including AI streaming and recruiter settings/upload/share flows.
+5. Choose a safe authenticated SSE transport for browser terminal notifications.
+6. Fix the test harness so full Maven tests are a dependable gate.
+7. Remove reactive blocking/manual subscription patterns and add timeouts/resource bounds.
+8. Decide whether Kafka workflows will be implemented or the unused local dependency/config should be simplified.
+9. Consolidate roles and normalize response/error schemas.
+10. Add retention, size, and abuse limits for chat, archives, recordings, OTP, AI, and containers.
+
+## 13. Change-routing memory
+
+- Auth/profile/JWT: `auth/**`, `SecurityConfig`, frontend `authStore` and `authService`.
+- Practice project/session: `project/**`, execution/terminal services, frontend practice/editor services.
+- Recruiter projects/access/settings/recordings: `recruiter/**`, local storage, frontend `recruiterService`.
+- Tenant: `tenant/**`, recruiter repository, frontend tenant service/pages.
+- Admin: `admin/**`, logo/project storage, frontend admin API/routes.
+- Terminal/preview: `terminal/**`, Docker configuration, frontend terminal/preview clients.
+- AI: `ai/**`, encrypted recruiter settings, frontend copilot.
+- Runtime: root `run.sh`, root Compose, `main/compose.yaml`, `application.properties`.
+
+## 14. Safe completion checklist for future backend jobs
+
+- [ ] Read all anchors and workspace instructions.
+- [ ] Check both git working trees and preserve unrelated changes.
+- [ ] Inspect current controller/service/repository/model/config, not just docs.
+- [ ] Identify affected roles and exact owner/tenant/project scope.
+- [ ] Search frontend consumers.
+- [ ] Validate request, sanitize output, and use correct status/envelope.
+- [ ] Keep blocking work off the event loop.
+- [ ] Bound file, stream, AI, Docker, and external work.
+- [ ] Verify authentication for REST, SSE, WebSocket, and preview separately.
+- [ ] Run compile and relevant tests; report environmental failures honestly.
+- [ ] Update every affected anchor in both repositories.
+- [ ] Commit only intended files; do not include unrelated user changes.
+
+## 15. Documentation truth rule
+
+If source and an anchor differ, inspect history and runtime configuration, then update the anchor to the verified current truth. Do not silently erase known debt. Do not write aspirations in the delivered-feature sections. Do not copy secret values. Use dates and concrete route/file names so the next session can resume without rediscovery.
+
+## Last audited
 
 2026-07-19

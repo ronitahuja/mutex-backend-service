@@ -1,132 +1,488 @@
-# Architecture
+# Backend Architecture Reference
 
-## System Overview
-The Mutex backend is a fully reactive microservice built with Spring Boot WebFlux. It connects to MongoDB for persistent storage, Redis for caching and reactive data streaming, Kafka for event streaming, and the Docker Java SDK for dynamic container orchestration. The service communicates with clients via REST APIs and WebSockets.
+This file is the technical map of `mutex-backend-service`. Read it before changing runtime behavior, routes, authentication, persistence, execution containers, AI, recordings, or cross-service contracts. It documents the implementation as it exists on 2026-07-19; statements under **Known debt** describe gaps and must not be mistaken for finished guarantees.
 
-## Repository and Local Runtime Topology
+## 1. Service identity
 
-- The Maven/Spring Boot application lives in `main/`; `main/mvnw` is the canonical build wrapper.
-- `run.sh` at the service root is the canonical local-development entry point.
-- Spring Boot runs as a local Java process on the laptop at `localhost:8080`; it is intentionally absent from the development Compose services.
-- Docker Compose runs only `redis`, `kafka`, and `zookeeper` under the shared project/network name `shared-infrastructure`.
-- Redis is published to `localhost:6379`. Kafka is published to `localhost:9092` and uses `kafka:29092` for container-to-container broker traffic.
-- MongoDB is external Atlas infrastructure supplied through `MONGODB_URI`; no local MongoDB container is part of the current workflow.
-- `docker-compose.yml` at the service root is the canonical infrastructure definition. `main/compose.yaml` includes that file so there is only one service definition to maintain.
-- Spring Boot Compose lifecycle management remains disabled. `run.sh` starts or reuses shared containers before executing `main/mvnw spring-boot:run`.
-- The shared external volume `redis_data` preserves Redis state across backend restarts.
+- Product: Mutex, a role-based coding-practice, assessment, project authoring, and tenant-management platform.
+- Repository: `mutex-backend-service`.
+- Application source root: `main/`.
+- Java package root: `com.mutex`.
+- Entry point: `main/src/main/java/com/mutex/main/MainApplication.java`.
+- Build wrapper: `main/mvnw`.
+- Canonical local startup command: `./run.sh` from the service root.
+- Default local origin: `http://localhost:8080`.
+- API style: reactive REST plus SSE and WebSocket channels.
+- Persistence: MongoDB Atlas through reactive Spring Data.
+- Shared local infrastructure: Redis, Kafka, and ZooKeeper in Docker Compose.
+- Dynamic workload infrastructure: per-session execution containers created through the laptop Docker daemon.
+
+## 2. Technology inventory
+
+| Concern | Implementation |
+|---|---|
+| Language/runtime | Java 21 |
+| Framework | Spring Boot 3.3.5 |
+| HTTP model | Spring WebFlux / Project Reactor |
+| Security | Spring Security WebFlux, custom JWT filter, JJWT 0.12.6 |
+| Database | Reactive MongoDB |
+| Cache/ephemeral data | Reactive Redis |
+| Messaging configuration | Spring Kafka and Reactor Kafka |
+| Live transport | Spring WebSocket, SSE, WebRTC signalling relay |
+| Validation | Jakarta Bean Validation |
+| API discovery | SpringDoc OpenAPI 2.5 |
+| Email | Spring Mail |
+| Container control | Docker Java 3.3.6 |
+| Archive handling | Apache Commons Compress and ZIP APIs |
+| JSON | Jackson |
+| Boilerplate reduction | Lombok |
+| Local development | Maven wrapper, Docker Compose, optional DevTools |
+
+## 3. Local runtime topology
+
+The backend itself runs on the laptop. Compose must not run a second backend instance.
 
 ```text
-Frontend (Vite) ───────> localhost:8080 (local Spring Boot process)
-                               │
-                               ├──> MongoDB Atlas (`MONGODB_URI`)
-                               ├──> localhost:6379 (Redis container)
-                               ├──> localhost:9092 (Kafka container)
-                               └──> local Docker socket (execution containers)
-
-Kafka container ───────> zookeeper:2181
+Browser / mutex-web-service
+             |
+             | REST, SSE, WS
+             v
+localhost:8080 — local Spring Boot JVM
+       |            |             |             |
+       v            v             v             v
+ MongoDB Atlas  Redis :6379   Kafka :9092   Docker socket
+                                     |             |
+                                     v             v
+                               ZooKeeper       execution containers
 ```
 
-## Reactive Architecture
-- **Framework**: Spring Boot 3.3.5 WebFlux (fully reactive).
-- **Database**: MongoDB (Reactive) via `spring-boot-starter-data-mongodb-reactive`.
-- **Cache**: Redis (Reactive) via `spring-boot-starter-data-redis-reactive`.
+- `run.sh` validates Docker, Docker Compose, the Docker engine, the Compose file, and `main/mvnw`.
+- It reads the service-root `.env` without evaluating shell commands.
+- `MONGODB_URI` is required; MongoDB is not part of the Compose stack.
+- It creates or reuses the external `redis_data` volume.
+- It starts or reuses `zookeeper`, `kafka`, and `redis`; an unhealthy dependency is restarted.
+- It exports laptop-safe endpoints: Redis `localhost:6379`, database `0`, and Kafka `localhost:9092`.
+- It defaults `SERVER_PORT` to `8080` and disables Spring's automatic Compose lifecycle.
+- It changes into `main/` and uses `exec ./mvnw spring-boot:run`, so terminal signals reach Spring Boot.
+- Ctrl+C stops the local JVM but intentionally leaves shared dependency containers running for reuse.
+- `docker-compose.yml` owns only infrastructure. `main/compose.yaml` includes the root definition to prevent duplicate configuration.
+- The Compose project and network are named `shared-infrastructure`.
+- Kafka advertises `localhost:9092` to the laptop and `kafka:29092` inside Compose.
+- Port `8080` conflicts are operational state. Identify and stop the stale listener; do not silently move the backend or edit application contracts to evade the conflict.
 
-## Package Structure
+## 4. Bootstrap and request lifecycle
+
+1. `MainApplication` starts component scanning and scheduling.
+2. Configuration creates MongoDB, Redis, Kafka, Docker, CORS, OpenAPI, static-resource, WebSocket, and security components.
+3. An incoming REST request passes through the WebFlux security chain.
+4. `JwtAuthFilter` reads only `Authorization: Bearer <token>` and, when valid, places an authenticated principal and `ROLE_<role>` authority into the reactive context.
+5. Route matchers determine whether the request is public, authenticated, or role-restricted.
+6. Controllers validate transport input and delegate to services.
+7. Services enforce business rules and ownership, call reactive repositories or integrations, and return `Mono` or `Flux`.
+8. Controllers usually return `ApiResponse<T>`; streaming and proxy endpoints intentionally use transport-specific responses.
+9. `GlobalExceptionHandler` translates known failures. Some controller-local response patterns still differ and are listed as debt.
+
+## 5. Package map and responsibility boundaries
+
+```text
+com.mutex.main
+  MainApplication
+
+com.mutex.config
+  SecurityConfig, CorsConfig, WebSocketConfig, WebConfig, OpenApiConfig
+  DockerConfig, RedisConfig, KafkaConfig, LocalStorageService
+
+com.mutex.common
+  ApiResponse, ApiException, GlobalExceptionHandler
+  EmailUtil, EncryptionUtil, HealthController
+
+com.mutex.auth
+  AuthController, AuthService, JwtService, JwtAuthFilter, OtpService
+  PracticeUser, RecruiterUser, TenantUser, UserRole
+  auth request/response DTOs and reactive repositories
+
+com.mutex.project
+  ProjectController, ProjectService, ProjectSessionService
+  ProjectGeneratorService, Project, ProjectSession, ProjectFile, LlmOption
+  project DTOs and repositories
+
+com.mutex.admin
+  AdminAuthController, AdminController
+  AdminUser and AdminUserRepository
+
+com.mutex.tenant
+  TenantAdminController and tenant-administration flows
+
+com.mutex.recruiter
+  RecruiterController, ScreenRecordingService
+  ProjectAccess, ScreenRecording, UserLLMSettings
+  recruiter DTOs and repositories
+
+com.mutex.terminal
+  TerminalController, PreviewProxyController
+  TerminalWebSocketHandler, ScreenStreamWebSocketHandler
+  DockerTerminalService, TerminalSession and repository
+
+com.mutex.execution
+  ExecutionController, TestCaseExecutionService
+  TestCase, TestSuite, Param, ExecutionResult
+
+com.mutex.ai
+  AiChatController, AiChatService, CodeIndexingService, LlmModelFetchService
+  LlmApi abstraction and OpenAI/Claude/Gemini adapters
+  MCP client/mapping, chat models/DTOs/repository
+
+com.mutex.interview
+  InterviewChatController, InterviewChat and repository
 ```
-com.mutex.main          - MainApplication.java (entry point)
-com.mutex.config        - SecurityConfig, WebSocketConfig, DockerConfig, KafkaConfig, RedisConfig, CorsConfig, WebConfig, OpenApiConfig, LocalStorageService
-com.mutex.common        - GlobalExceptionHandler, ApiException, ApiResponse DTO, EmailUtil, EncryptionUtil, HealthController
-com.mutex.auth          - AuthController, AuthService, JwtService, OtpService, JwtAuthFilter
-                          Models: PracticeUser, RecruiterUser, TenantUser, UserRole enum
-                          DTOs: LoginRequest, LoginResponse, AuthResponse, SignupPracticeRequest, SignupRecruiterRequest, UpdateProfileRequest, UserProfile, PracticeProfileResponse, RecruiterProfileResponse, CandidateProfileResponse
-                          Repos: PracticeUserRepository, RecruiterUserRepository, TenantUserRepository
-com.mutex.project       - ProjectController, ProjectService, ProjectSessionService, ProjectGeneratorService
-                          Models: Project, ProjectFile, ProjectSession, LlmOption
-                          DTOs: CreateProjectRequest, FileContentRequest, FileTreeNode, ProjectResponse, LlmOptionPublic
-                          Repos: ProjectRepository, ProjectSessionRepository
-com.mutex.terminal      - TerminalController, PreviewProxyController
-                          Handlers: TerminalWebSocketHandler, ScreenStreamWebSocketHandler
-                          Model: TerminalSession
-                          Repo: TerminalSessionRepository
-                          Service: DockerTerminalService
-com.mutex.ai            - AiChatController, AiChatService, CodeIndexingService, LlmModelFetchService
-                          LLM: LlmApi (interface), LlmApiFactory, OpenAiApi, ClaudeApi, GeminiApi, LlmMessageChunk
-                          MCP: McpClient, McpToolMapper
-                          Models: ChatMessage, ChatSession, CodeChunk
-                          DTOs: ChatRequest, ChatResponse, IndexRequest
-                          Repo: ChatSessionRepository
-com.mutex.recruiter     - RecruiterController, ScreenRecordingService
-                          Models: ProjectAccess, ScreenRecording, UserLLMSettings
-                          DTOs: CreateRecruiterProjectRequest, FetchModelsRequest, LLMSettingsRequest, LlmModelDto, RecordingChunkRequest, ShareProjectRequest
-                          Repos: ProjectAccessRepository, ScreenRecordingRepository, UserLLMSettingsRepository
-com.mutex.admin         - AdminAuthController, AdminController, AdminUser, AdminUserRepository
-com.mutex.tenant        - TenantAdminController
-com.mutex.interview     - InterviewChatController, InterviewChat model, InterviewChatRepository
-com.mutex.execution     - ExecutionController, TestCaseExecutionService
-                          Models: ExecutionResult, Param, TestCase, TestSuite
+
+Controllers own HTTP details, services own orchestration and authorization-sensitive business logic, repositories own persistence queries, models own stored shape, and DTOs own public request/response shape. Do not return password hashes, encrypted credentials, internal storage keys, or other persistence-only fields.
+
+## 6. Route and authorization matrix
+
+### Public or specially permitted
+
+- `OPTIONS /**`: CORS preflight.
+- `/health`: health response.
+- `/api/auth/**`: signup, login, and OTP operations, except the exact `/api/auth/me` matcher described below.
+- `/api/admin/auth/login`: administrator login.
+- `/api/tenant-admin/public/**`: onboarding completion.
+- `/api/public/**`: public static assets such as tenant logos.
+- `/ws/**`: currently permitted at the HTTP security layer.
+- Swagger/OpenAPI routes configured in `SecurityConfig`.
+
+### Authenticated or role-limited
+
+- Exact `/api/auth/me`: authenticated and deliberately matched before public `/api/auth/**`.
+- `/api/admin/**`: `ADMIN`.
+- `/api/tenant-admin/**`: `TENANT_ADMIN`, except public onboarding.
+- Recording upload, upload-URL, and completion exceptions: any authenticated principal where explicitly matched.
+- `/api/recruiter/**`: `RECRUITER` after the recording exceptions.
+- `/api/practice/**`: `PRACTICE` or `CANDIDATE`.
+- Remaining unmatched API routes: authenticated.
+- `TerminalController.notifications`: method-level `hasRole('RECRUITER')`.
+
+Matcher ordering is security behavior. Exact exceptions must precede broader wildcards.
+
+## 7. Complete HTTP endpoint inventory
+
+### Authentication and profiles — `/api/auth`
+
+- `POST /signup/practice`: create a practice learner and initiate verification.
+- `POST /login/tenant-admin`: tenant administrator login.
+- `POST /login/practice`: practice learner login.
+- `POST /login/recruiter`: recruiter login.
+- `POST /verify-email`: validate an OTP.
+- `POST /resend-otp`: issue a replacement verification OTP.
+- `POST /send-candidate-otp`: send assessment candidate access OTP.
+- `POST /login/candidate`: candidate OTP login.
+- `GET /me`: return the sanitized current practice, recruiter, or candidate profile.
+- `PUT /me`: update display name for supported practice/recruiter profiles.
+
+There is currently no implemented `POST /api/auth/signup/recruiter`, even though the frontend service exposes a client helper for it.
+
+### Practice projects and templates
+
+- `GET /api/templates`: list active public templates. Security currently falls through to authenticated access despite the public-template name.
+- `GET /api/templates/{id}`: retrieve one template.
+- `POST /api/practice/projects`: start a project session from a template or supported request.
+- `GET /api/practice/projects`: list the current user's sessions.
+- `GET /api/practice/projects/{id}`: load one owned session.
+- `PUT /api/practice/projects/{id}/files/content`: update a session file.
+- `GET /api/practice/projects/{id}/files/content`: read a session file.
+- `GET /api/practice/projects/{id}/tree`: obtain the file tree.
+- `GET /api/practice/projects/{id}/download`: download the project archive.
+- `POST /api/practice/projects/{id}/submit`: submit the session.
+- `PUT /api/practice/projects/{id}/timer`: persist elapsed seconds.
+
+### Execution — `/api/execution`
+
+- `POST /projects/{projectId}/run`: execute public/private test cases and return structured results.
+
+### AI chat — `/api/chat`
+
+- `POST /{projectId}/message`: send a chat request and stream model chunks as `text/event-stream`.
+- `GET /{projectId}/history`: load chat history for the authenticated user/project.
+- `DELETE /{projectId}/history`: clear history.
+- `POST /{projectId}/index`: index project code for retrieval.
+
+### Recruiter — `/api/recruiter`
+
+- `POST /llm/models/fetch`: query provider model metadata.
+- `POST /projects/generate`: generate project material with an LLM.
+- `POST /projects`: create a recruiter-owned project.
+- `GET /projects`: list the current recruiter's projects.
+- `GET /projects/{projectId}`: read an owned project.
+- `PUT /projects/{projectId}`: update an owned project.
+- `DELETE /projects/{projectId}`: delete/deactivate an owned project.
+- `POST /projects/{projectId}/upload`: upload a ZIP to an existing project.
+- `PUT /projects/{projectId}/files`: write or replace a file.
+- `DELETE /projects/{projectId}/files`: delete a file.
+- `GET /projects/{projectId}/files-tree`: list the archive tree.
+- `GET /projects/{projectId}/file-content`: read one file.
+- `PUT /projects/{projectId}/testcases/{tcId}`: update a test case.
+- `DELETE /projects/{projectId}/testcases/{tcId}`: remove a test case.
+- `POST /projects/{projectId}/share`: grant candidate access.
+- `GET /projects/{projectId}/access`: list grants.
+- `PUT /projects/{projectId}/access/{email}/revoke`: revoke a grant.
+- `GET /projects/{projectId}/settings/llm/{email}`: return sanitized candidate/project LLM settings.
+- `POST /projects/{projectId}/settings/llm/{email}`: save encrypted LLM settings.
+- `GET /projects/{projectId}/recordings/{email}`: recording metadata/chunks.
+- `POST /projects/{projectId}/recordings/chunk`: ingest recording chunk metadata/content.
+- `GET /recordings/upload-url`: upload instruction/URL contract.
+- `GET /recordings/view-url`: view instruction/URL contract.
+- `POST /recordings/complete`: finalize a recording.
+- `POST /recordings/upload`: multipart recording upload.
+- `GET /projects/{projectId}/video-recordings/candidates`: list recorded candidates.
+- `GET /projects/{projectId}/video-recordings/candidates/{userEmail}`: list one candidate's recordings.
+- `GET /recordings/view`: serve/view a recording.
+
+### Tenant administration — `/api/tenant-admin`
+
+- `GET /me`: sanitized tenant profile.
+- `PUT /me`: display-name update with password hash removed from output.
+- `GET /recruiters`: list recruiters belonging to the current tenant.
+- `POST /recruiters`: invite/create a recruiter under that tenant.
+- `DELETE /recruiters/{id}`: remove/deactivate a tenant-owned recruiter.
+- `POST /public/onboard`: finish onboarding from the limited onboarding token.
+
+### Platform administration
+
+`/api/admin/auth`:
+
+- `POST /login`, `GET /me`, `GET /users`, `POST /users`, `PUT /users/{id}`, `DELETE /users/{id}`.
+
+`/api/admin`:
+
+- Project authoring: `POST /projects`, `GET /projects`, `GET /projects/{id}`, `PUT /projects/{id}`, `PATCH /projects/{id}/toggle`, `DELETE /projects/{id}`.
+- Project archives/files: `POST /projects/{id}/upload`, `GET /projects/{id}/files-tree`, `GET /projects/{id}/file-content`.
+- AI authoring: `POST /projects/generate`.
+- Tests: `PUT /projects/{id}/testcases/{tcId}`, `DELETE /projects/{id}/testcases/{tcId}`.
+- Recruiters: `GET /recruiters`, `POST /recruiters`, `DELETE /recruiters/{id}`.
+- Tenant admins: `GET /tenant-admins`, multipart `POST /tenant-admins`, multipart `PUT /tenant-admins/{id}`.
+
+### Interview communication — `/api/interview/chat`
+
+- `GET /{projectId}/{candidateEmail}`: load project/candidate messages.
+- `POST /api/interview/chat`: append a message.
+
+### Terminal and preview
+
+- `POST /api/terminal/{sessionId}/approve-command`: respond to a pending command decision.
+- `GET /api/terminal/notifications/{projectId}`: recruiter-only SSE notification stream.
+- `/api/preview/{sessionId}/{port}/**`: proxy HTTP traffic to a mapped execution-container port.
+
+## 8. WebSocket channels
+
+- `/ws/terminal/{projectId}` connects a browser terminal to a Docker-backed session.
+- `/ws/screen/**` relays screen-sharing/WebRTC signalling messages.
+- WebSocket handler mapping order is `-1` so it takes precedence over ordinary handlers.
+- The frontend currently includes a token query parameter, but the handlers do not validate it or establish an authenticated principal.
+- Screen sessions accept project/email/role-style routing data without cryptographically validating identity or ownership.
+- Terminal lookup does not yet prove that the socket principal owns the requested project/session.
+- These are critical security gaps, not intended architecture. Before production, authenticate the handshake, bind identity from verified credentials, enforce project/session ownership, and use origin restrictions.
+
+## 9. Domain model and MongoDB collections
+
+All major collections use an integer `active` field for soft-deletion/filtering and timestamps where implemented.
+
+| Collection/model | Important stored fields |
+|---|---|
+| `admin_users` / `AdminUser` | id, active, email, passwordHash, name, createdBy, createdAt |
+| `practice_users` / `PracticeUser` | id, active, name, email, passwordHash, college, dob, passout year, current company, LinkedIn, role, verification, timestamps |
+| `recruiter_users` / `RecruiterUser` | id, active, name, companyEmail, passwordHash, company, website, tenantId, role, verification, timestamps |
+| `tenant_users` / `TenantUser` | id, active, name, email, passwordHash, phone, company, logo key/path, role, verification, timestamps |
+| `projects` / `Project` | id, active, public flag, ownerId, name, description, readme, difficulty, tags, languages, category, archive key, tests, Dockerfile path, estimated minutes, LLM options, status, thumbnail, order, indexing status, timestamps |
+| `project_sessions` / `ProjectSession` | id, active, userId, userRole, projectId, name, description, base archive key, tests, Dockerfile path, status, LLM options, elapsedSeconds, timestamps, submittedAt |
+| `terminal_sessions` / `TerminalSession` | id, active, sessionId, userId, containerId/name, status, creation/activity timestamps |
+| `project_access` / `ProjectAccess` | id, active, recruiterProjectId, userEmail, OTP/verification state, granted/started/last-access timestamps |
+| `video_recordings` / `ScreenRecording` | id, active, recruiter/project/email relationship, chunk/storage information, state, timestamps, duration/size |
+| `user_llm_settings` / `UserLLMSettings` | id, active, project, email, provider/model, encrypted API/secret keys, endpoint, capabilities, token limit, recording flag, timestamps |
+| chat session collection / `ChatSession` | id, active, projectId, user identity, message list, timestamps |
+| interview chat collection / `InterviewChat` | id, projectId, candidate email, sender, message, timestamp |
+
+Do not rely on outdated names such as `files` or `containerId` in `ProjectSession`; the current model stores archive/session metadata and Docker state separately in `TerminalSession`.
+
+## 10. Identity, roles, and token behavior
+
+- Main business roles: `PRACTICE`, `RECRUITER`, `TENANT_ADMIN`.
+- `ADMIN`, `CANDIDATE`, and limited `ONBOARDING` authorities are also emitted/used even though `UserRole` does not enumerate all of them.
+- JWTs include the account identifier as subject plus email/role claims as required by flow.
+- Candidate JWT subject is the candidate email.
+- Tenant onboarding uses a limited `ONBOARDING` token; initial tenant data can exist before password completion.
+- Passwords are hashed and must never be logged or returned.
+- Profile update names are trimmed and constrained to 2–120 characters.
+- Practice and recruiter profile reads/updates use `/api/auth/me`; tenant admins use `/api/tenant-admin/me`; platform admins use admin-user APIs.
+- `AuthService.getCurrentUser` is not the tenant-profile path; tenant behavior remains inside the tenant controller/service flow.
+
+## 11. Project and assessment lifecycle
+
+1. An admin creates a public template or a recruiter creates an owned assessment project.
+2. Source is stored as a local ZIP referenced by `projectS3Key`, despite the legacy S3-oriented field name.
+3. A practice user starts a `ProjectSession`, which snapshots project metadata, tests, Dockerfile path, LLM options, and timer state.
+4. File reads/writes operate on the stored archive and/or running execution container depending on service path.
+5. Execution uses configured test cases (`http`, `file_exists`, or `command`) and separates public and private result visibility.
+6. Timer updates persist `elapsedSeconds`.
+7. Submit changes status and records submission time.
+8. Recruiter candidate access is represented separately by `ProjectAccess` and OTP-based login.
+
+Ownership must be checked from the authenticated identity, never accepted from a request body. Recruiter project services normally resolve projects by both ID and owner; practice sessions normally check `userId`.
+
+## 12. Docker terminal and preview architecture
+
+- `DockerTerminalService` talks to the local Docker socket.
+- It chooses or builds/pulls an image, creates a TTY container, opens stdin/stdout/stderr, and uses `/workspace`.
+- Containers expose ports `3000`, `5173`, `8080`, and `4200`, mapped to random host ports.
+- Host configuration applies `docker.memory-mb` converted to bytes, `docker.cpu-quota`, bridge networking, and no auto-remove.
+- Template archives are extracted into `/workspace` when the image is not already a prebuilt Mutex template image.
+- Terminal session metadata is persisted separately from the project session.
+- A scheduled cleanup runs every five minutes and stops/removes sessions inactive beyond `docker.idle-timeout-minutes`.
+- Preview proxy looks up the running terminal session and forwards to the selected mapped host port.
+- The terminal command gate is a first-token allowlist plus recruiter approval flow. Its allowlist includes powerful programs such as package managers, Git, and `rm`; it is not a complete sandbox or authorization boundary.
+- Container network mode is currently `bridge`, not network isolation. The configuration default described as `none` is not what container creation applies.
+- Preview ownership/role verification contains a TODO and is not complete.
+
+## 13. AI architecture
+
+- `LlmApi` defines a provider abstraction.
+- `LlmApiFactory` selects OpenAI, Claude, Gemini, or configured compatible behavior.
+- `LlmModelFetchService` discovers provider models for recruiter configuration.
+- Recruiter/user settings store provider, model, endpoint, capabilities, max tokens, and encrypted credentials.
+- `AiChatService` streams generated chunks and persists chat history.
+- `CodeIndexingService` splits/indexes project code; Redis stores short-lived code chunks/index data.
+- OpenAI embedding configuration is present, including the `text-embedding-3-small` model.
+- MCP client/tool mapping exists, but some context/tool-response paths contain TODO/null behavior and are incomplete.
+- The frontend currently calls an obsolete `GET /api/chat/{projectId}/stream`; the backend implements `POST .../message` SSE.
+
+## 14. Redis, Kafka, email, and storage
+
+### Redis
+
+- OTP keys follow `otp:{purpose}:{email}`.
+- OTP length defaults to six digits; expiry defaults to ten minutes.
+- Successful verification deletes the OTP.
+- Redis also supports code-index chunk data.
+- The local database index is `0`.
+
+### Kafka
+
+Configured topics are:
+
+- `terminal.output` — 3 partitions.
+- `code.execution` — 3 partitions.
+- `execution.result` — 3 partitions.
+- `recording.chunk` — 3 partitions.
+- `otp.email` — 1 partition.
+
+The present audit found configuration/topic beans but no active producer/consumer business pipeline. Treat Kafka-backed processing as configured infrastructure, not a delivered event-driven feature.
+
+### Email
+
+- Spring Mail settings come from environment variables.
+- OTP mail work is moved to bounded-elastic execution where implemented.
+- Never document live SMTP credentials or OTP values.
+
+### Local storage
+
+`LocalStorageService` currently replaces an S3 implementation and stores beneath service-local `storage/`:
+
+```text
+storage/projects/{projectId}.zip
+storage/skills/{id}.zip
+storage/logos/{id}{extension}
+storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 ```
 
-## MongoDB Collection Mappings
-- **practice_users**: id, name, email, passwordHash, college, dob, role, emailVerified
-- **recruiter_users**: id, name, companyEmail, passwordHash, tenantId, role
-- **tenant_users**: id, name, email, companyName, companyLogoKey
-- **projects**: id, title/name, description, readme, difficulty, tags, languages, category, dockerFilePath, estimatedMinutes, testCases, status, llmOptions, isPublic, ownerId, order, thumbnailUrl, indexingStatus
-- **project_sessions**: id, projectId, userId, startedAt, status, containerId, files, testCases, dockerFilePath, elapsedSeconds, llmOptions
-- **terminal_sessions**: id, sessionId, containerId, status
-- **video_recordings (ScreenRecording)**: manages video chunks for proctoring
-- **ChatSession / ChatMessage**: AI copilot conversation history
-- **InterviewChat**: candidate-recruiter live chat
-- **AdminUser**: admin credentials
-- **ProjectAccess**: userEmail, otpVerified, active, grantedAt, lastAccessedAt
-- **UserLLMSettings**: provider, model, capabilities, maxTokens, screenRecordingEnabled
+`WebConfig` exposes public logo resources under `/api/public/logos/**`. ZIP reads/rewrites and filesystem access are blocking work; they must be bounded and path-normalized. Some current paths still perform blocking operations in reactive flows or swallow low-level exceptions.
 
-## WebSocket Configuration
-- `/ws/terminal/{id}` for terminal PTY streaming.
-- `/ws/screen/**` for screen streaming.
-- Handler mapping order is set to `-1`.
+## 15. Configuration contract
 
-## Kafka Topics
-- `project-events`: Used for event streaming.
+Configuration sources, in precedence order, are environment variables and `application.properties` defaults. Important names include:
 
-## Redis Integration
-- Utilizes `ReactiveRedisTemplate` with `Jackson2JsonRedisSerializer`.
+- `MONGODB_URI`.
+- Redis host, port, password/database settings.
+- `KAFKA_BOOTSTRAP_SERVERS` and Kafka consumer-group/serializer settings.
+- JWT secret and expiration.
+- encryption key.
+- SMTP host, port, username, password, and sender settings.
+- OpenAI/provider endpoints, keys, models, and embedding settings.
+- Docker socket/host, memory MB, CPU quota, idle timeout, and intended network configuration.
+- OTP expiry and length.
+- `SERVER_PORT`.
 
-## Docker Integration
-- Dynamic code-execution container provisioning uses the local Docker daemon through the DockerClient Unix socket.
-- Infrastructure containers and dynamic code-execution containers are separate concerns: Compose owns Redis/Kafka/ZooKeeper, while `DockerTerminalService` owns per-session execution containers.
-- Local backend development must retain access to the laptop's Docker socket because terminal and test execution features create containers dynamically.
+Never paste `.env` values into anchors, source, test fixtures, commits, or logs. The repository currently contains development fallbacks for JWT/encryption secrets; these are unsafe for production and must be replaced by required secret injection and startup validation.
 
-## Security Chain
-- WebFlux security chain relies on `JwtAuthFilter` directly feeding into `ReactiveSecurityContextHolder`.
-- `/api/auth/me` is explicitly authenticated before the broader public `/api/auth/**` matcher. It supports profile reads and learner/recruiter display-name updates.
-- `/api/tenant-admin/me` remains protected by the `TENANT_ADMIN` route matcher and supports tenant profile reads and display-name updates.
+## 16. Cross-service API contract mismatches
 
-## Profile API Contract
+The sibling `mutex-web-service` currently expects several routes or methods that this backend does not implement:
 
-- `PUT /api/auth/me` accepts validated `{ "name": string }` for `PRACTICE` and `RECRUITER` JWTs and returns the matching `UserProfile` DTO.
-- `PUT /api/tenant-admin/me` accepts the same display-name payload for tenant administrators and returns a sanitized `TenantUser` without `passwordHash`.
-- Platform-admin self-editing continues through `PUT /api/admin/auth/users/{id}`.
-- Names are trimmed before validation/persistence and must contain 2–120 characters. The compact profile flow does not change login email or password.
+- Recruiter signup under `/api/auth/signup/recruiter`.
+- AI `GET /api/chat/{id}/stream` instead of backend `POST /message` SSE.
+- Project-level AI settings under `/api/projects/{id}/llm-settings`.
+- Recruiter upload at `/api/recruiter/projects/upload` instead of `/{projectId}/upload`.
+- Project archive and share-link routes.
+- `PUT` for recruiter LLM settings instead of backend `POST`.
+- Browser `EventSource` cannot attach the normal Authorization header expected by the protected terminal-notification SSE endpoint.
 
-## Service Layer Patterns
-- Factory pattern utilized (e.g., `LlmApiFactory`).
-- Facade pattern implemented (e.g., `DockerTerminalService`).
-- DTO pattern with clear separation from models.
-- Abstracted service layers.
+Do not mask these discrepancies in documentation. Any repair must update both repositories or provide an explicitly versioned compatibility endpoint.
 
-## External Integrations
-- **AWS S3**: Currently stubbed with `LocalStorageService`.
-- **OpenAI**: Used for embeddings (`text-embedding-3-small`) and LLM text generation.
-- **Other LLMs**: API integrations for Claude and Gemini.
-- **MCP Client**: Handles external model context integration.
+## 17. Verification surface
 
-## Configuration Sources
+- Compile: `cd main && ./mvnw -q -DskipTests compile`.
+- Tests: `cd main && ./mvnw test`.
+- Existing tests include application context, terminal WebSocket handler, and Docker terminal service tests.
+- A compile passed during the 2026-07 audit.
+- Full tests are not currently a reliable green gate on the audited Oracle JDK 21 machine: Mockito inline/Byte Buddy self-attachment fails, and the context test can fail when `MONGODB_URI` is missing or invalid.
+- For endpoint work, verify security status, validation, response shape, owner isolation, and sibling frontend usage.
+- For Docker work, verify cleanup, port mapping, resource limits, session ownership, and failure cleanup.
+- For streaming work, verify connection authentication, cancellation, reconnect behavior, and resource release.
 
-- Root `.env`: local secrets and external service settings; values must never be copied into documentation.
-- `main/src/main/resources/application.properties`: Spring defaults and environment-variable mappings.
-- `run.sh`: local-only connection overrides for Redis, Kafka, Redis database `0`, server port `8080`, and disabled Spring Compose lifecycle.
-- Root `docker-compose.yml`: health checks, listener configuration, host port publication, network, and persistent Redis volume.
+## 18. Known debt and risk register
 
-## Last Updated
+### Critical
+
+- WebSocket paths are permitted and handlers do not authenticate the supplied token or enforce project/session ownership.
+- Preview proxy ownership/role enforcement is incomplete.
+- Development fallback JWT and encryption secrets are unsafe if deployed.
+
+### High
+
+- Frontend/backend route and method drift listed above breaks several workflows.
+- Terminal command approval is not a strong sandbox; container networking is bridge-enabled.
+- SSE authentication does not match browser `EventSource` limitations.
+- Interview chat is generally authenticated but lacks clearly centralized project/candidate ownership enforcement.
+
+### Medium
+
+- Kafka topics are configured without an implemented producer/consumer workflow.
+- Reactive flows contain blocking ZIP/Docker calls, `.block()`, and manual `.subscribe()` patterns requiring audit.
+- Local storage still uses legacy S3 naming and has inconsistent error propagation.
+- User role representation is fragmented across enum and free-form strings.
+- API envelope/error behavior is not completely uniform.
+- Templates are named public but not explicitly public in security rules.
+- AI context/MCP paths are partial.
+- Full tests are environment-sensitive.
+- `DockerTerminalService.java.patch` is a stray source-tree artifact and should be reviewed then removed in a dedicated cleanup.
+
+## 19. Change-routing guide
+
+| Change | Start here | Also inspect |
+|---|---|---|
+| Login/JWT/roles | `auth`, `SecurityConfig` | frontend auth store/client, every role matcher |
+| Profile behavior | auth or tenant/admin controller | profile DTOs, frontend shell/modal |
+| Practice session | `project` | execution, terminal, frontend IDE/store |
+| Recruiter project | `recruiter`, `project` | local storage, access, recordings, frontend service |
+| Tenant workflow | `tenant` | recruiter ownership, onboarding token, frontend tenant pages |
+| Admin workflow | `admin` | multipart storage, frontend admin API/routes |
+| Terminal/preview | `terminal`, `DockerTerminalService` | Docker config, WS/SSE security, frontend terminal |
+| AI | `ai`, recruiter LLM settings | encryption, provider configs, frontend copilot |
+| Recording | `recruiter`, storage | security exceptions, frontend recorder |
+| Infrastructure | `run.sh`, Compose, properties | README and all anchor startup references |
+
+## 20. Documentation maintenance rule
+
+When behavior changes, update the relevant code, tests, frontend/backend contract, and every affected anchor in the same task. `Architecture.md` describes what exists; `Design.md` defines implementation standards; `PRD.md` defines user-visible requirements; `Phases.md` tracks status and sequence; `Rules.md` defines non-negotiable working constraints; `Memory.md` provides the next-session handoff.
+
+## Last audited
 
 2026-07-19
