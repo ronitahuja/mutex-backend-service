@@ -11,18 +11,19 @@ Status vocabulary:
 
 ## Phase 0 — Repository and local runtime foundation
 
-**Status: Delivered for local development**
+**Status: Delivered and verified for local development with managed services**
 
 Delivered:
 
 - Java 21 / Spring Boot 3.3.5 Maven application in `main/`.
 - Reactive MongoDB, Redis, WebFlux, security, validation, mail, Kafka, Docker, and OpenAPI dependencies.
-- Dependency-only Compose stack for Redis, Kafka, and ZooKeeper.
 - Local laptop-hosted Spring Boot process on port 8080.
-- Minimal root `run.sh` that exports trusted shell-compatible `.env`, creates the Redis volume if absent, reuses running dependencies, starts stopped ones, creates only missing ones, and execs Maven.
+- Root `run.sh` that exports trusted shell-compatible `.env`, validates external service/TLS requirements without printing values, rejects local Redis/Kafka endpoints, and execs Maven.
 - UTF-8 `.gitignore` that actually ignores local `.env`, plus a tracked placeholder-only `.env.example` configuration contract.
-- Shared Compose project/network and dual Kafka listeners.
-- Spring Compose lifecycle disabled for local backend.
+- `.aiven/` excluded from both Git and Docker build contexts so runtime credentials and Kafka CA material remain local-only.
+- Aiven Redis/Valkey TLS and Aiven Kafka SASL/TLS property mapping.
+- Untracked `.aiven/` certificate directory contract for the Kafka project CA.
+- Local Redis/Kafka/ZooKeeper Compose files and Spring Compose runtime integration removed.
 
 Remaining:
 
@@ -30,11 +31,12 @@ Remaining:
 - Document supported Docker/JDK versions in primary README if missing.
 - Make startup validation reject insecure production secrets.
 - Rotate every credential that appeared in previously tracked `.env` revisions; consider a coordinated history purge only after all consumers have rotated.
+- Rotate provider credentials that were pasted into conversation or previously committed, then update only ignored local configuration.
 - Add a safe diagnostic helper for an occupied port without auto-killing unrelated processes.
 
 Gate:
 
-- `./run.sh` starts dependencies and local backend from a clean configured checkout.
+- `./run.sh` starts only the local backend and successfully connects to configured Atlas/Aiven services from a clean configured checkout.
 
 ## Phase 1 — Authentication, OTP, and profile foundation
 
@@ -286,8 +288,9 @@ Gate:
 
 Delivered:
 
-- Kafka/ZooKeeper Compose services.
-- Kafka configuration and topic beans for terminal output, execution, result, recording chunks, and OTP email.
+- Aiven Kafka SASL/TLS configuration and topic beans for terminal output, execution, result, recording chunks, and OTP email.
+- Broker-default topic replication rather than a hardcoded local single replica.
+- Topic partition declarations capped at two to match the active Aiven service-plan limit; `otp.email` remains single-partition.
 
 Not delivered:
 
@@ -296,7 +299,7 @@ Not delivered:
 
 Decision required:
 
-- Either implement a concrete asynchronous use case end-to-end or remove unnecessary runtime complexity. Do not claim Kafka-driven behavior while only topics exist.
+- Either implement a concrete asynchronous use case end-to-end or remove unnecessary managed Kafka cost/complexity. Do not claim Kafka-driven behavior while only topics exist.
 
 ## Phase 11 — API consistency and cross-service alignment
 

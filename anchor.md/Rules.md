@@ -27,15 +27,15 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 
 - `./run.sh` is the canonical developer entry point.
 - Spring Boot runs locally on the laptop at port `8080`.
-- Docker Compose runs Redis, Kafka, and ZooKeeper only.
-- Source and export only the trusted ignored shell-compatible `.env`; keep `run.sh` limited to environment export, shared-container startup, and Maven handoff.
+- Redis/Valkey and Kafka run on Aiven; no local Redis, Kafka, or ZooKeeper dependency container belongs to the normal workflow.
+- Source and export only trusted ignored shell-compatible `.env` and optional `.aiven/runtime.env`; load the Aiven override second and keep `run.sh` limited to environment validation, CA-path resolution, and Maven handoff.
 - MongoDB comes from `MONGODB_URI` in `.env`; do not add a local Mongo container unless explicitly requested.
-- Keep `SERVER_PORT=8080`, `REDIS_HOST=localhost`, `REDIS_PORT=6379`, `REDIS_DATABASE=0`, `KAFKA_BOOTSTRAP_SERVERS=localhost:9092`, and `SPRING_DOCKER_COMPOSE_ENABLED=false` in `.env`, not hardcoded launcher exports.
-- Keep Spring automatic Compose lifecycle disabled.
-- Use laptop addresses `localhost:6379` and `localhost:9092`; do not give the local JVM container-only hostnames.
-- Keep Kafka's internal listener `kafka:29092` for container traffic.
-- Keep dependency containers reusable after backend shutdown.
-- Reuse an exact-name running container, `docker start` an existing stopped one, and use this repository's Compose with `--no-deps` only to create a missing service.
+- Keep `SERVER_PORT=8080` and all Atlas/Aiven endpoint, user, password, protocol, database, mechanism, and truststore values in `.env`, not hardcoded launcher exports.
+- Require Redis TLS and Kafka `SASL_SSL`; do not disable certificate or hostname verification.
+- Keep the downloaded Kafka CA under ignored `.aiven/` (or another ignored local path) and never commit it.
+- Reject `localhost`, loopback, or container-only Redis/Kafka endpoints in the launcher.
+- Do not restore the removed Compose definitions or Spring Boot Compose runtime integration without explicit user authorization.
+- Dynamic terminal/execution containers still use the local Docker daemon and are independent of managed data services.
 - A port-8080 conflict is resolved by identifying/stopping the exact stale process, not by changing the product port.
 - Do not auto-kill an unidentified process.
 
@@ -43,6 +43,7 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 
 - Never display, log, copy, commit, or document `.env` values.
 - Keep `.env` ignored and untracked; verify with `git check-ignore -q .env`. Track only placeholder values in `.env.example`.
+- Keep `.aiven/` in both `.gitignore` and `.dockerignore`; never commit or copy downloaded CA/client certificates, runtime override files, or provider credential bundles into a Docker build context.
 - Keep `.gitignore` UTF-8 so Git applies its rules.
 - Treat any credential previously committed in `.env` as exposed and rotate it. Do not rewrite shared Git history without explicit coordination.
 - Never hardcode JWT secrets, encryption keys, SMTP credentials, Mongo URIs, LLM keys, OTPs, or passwords.
@@ -217,7 +218,8 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 
 - Do not call a feature Kafka-driven until a real producer and consumer are implemented.
 - Before business use, define versioned event schema, key, partitioning, consumer group, idempotency, retry, dead letter, retention, and monitoring.
-- Keep laptop/container listeners correct.
+- Use Aiven `SASL_SSL` with verified CA trust and injected credentials; never use plaintext or disable endpoint identification.
+- Let the managed broker enforce replication policy; do not restore hardcoded replication factor `1`.
 - Do not introduce duplicate inline and asynchronous side effects without an idempotency plan.
 - Remove unused complexity if the product chooses not to use Kafka.
 

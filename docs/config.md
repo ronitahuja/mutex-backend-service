@@ -326,10 +326,10 @@ public class SecurityConfig {
 ```java
     @Bean
     public NewTopic projectEventsTopic() {
-        return TopicBuilder.name("project-events").partitions(3).replicas(1).build();
+        return TopicBuilder.name("project-events").partitions(2).build();
     }
 ```
-*   When Spring Boot starts, the `KafkaAdmin` bean reads this `NewTopic` and makes an API call to the Kafka Broker (`localhost:9092`). If the topic `project-events` does not exist, it commands the broker to create it with 3 partitions (allowing 3 consumers to process messages in parallel) and 1 replica.
+*   When Spring Boot starts, the `KafkaAdmin` bean reads each `NewTopic` declaration and connects to the configured Aiven Kafka bootstrap endpoint over SASL/TLS. New topics request the declared partition count while leaving replication to the managed broker policy.
 
 ---
 

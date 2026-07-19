@@ -1,6 +1,0 @@
-# Keep Spring Boot's conventional Compose entry point connected to this
-# repository's own complete infrastructure definition.
-name: shared-infrastructure
-
-include:
-  - path: ../docker-compose.yml

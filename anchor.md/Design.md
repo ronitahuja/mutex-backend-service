@@ -333,7 +333,9 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 - Current configured topics: `terminal.output`, `code.execution`, `execution.result`, `recording.chunk`, `otp.email`.
 - Before publishing business events, define versioned schemas, keys/partitioning, consumer groups, retries, idempotency, dead-letter handling, retention, and observability.
 - Do not run both an inline side effect and an event consumer side effect without an idempotency strategy.
-- Keep local dual-listener configuration: laptop `localhost:9092`, container `kafka:29092`.
+- Managed Kafka uses `SASL_SSL`; `SCRAM-SHA-256` is the default mechanism unless the Aiven service is deliberately configured otherwise.
+- Trust the downloaded Aiven project CA through a PEM truststore. Never disable hostname/certificate verification or commit the CA/credential bundle.
+- Topic declarations specify application partition needs but defer replication factor to Aiven's broker/service policy.
 
 ## 23. Error handling and logging
 
@@ -352,21 +354,20 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 - Track active terminal containers, cleanup failures, execution duration, AI latency/token usage, OTP rate, recording upload failures, and storage size.
 - Scheduled cleanup must report failures and skipped/overlapping runs.
 - Startup logs may state which services/origins are configured, never their credentials.
-- Application shutdown should cancel streams and clean controllable resources without destroying shared Redis/Kafka containers.
+- Application shutdown should cancel streams and clean controllable resources; managed Redis/Valkey and Kafka lifecycles are external to this process.
 
 ## 25. Configuration design
 
 - `.env` is a trusted local shell-compatible file, ignored and untracked; URI or values containing shell metacharacters must be quoted.
 - `.env.example` is the tracked placeholder-only contract. Never place a working provider URI, password, token, access key, or encryption key in it.
-- `application.properties` maps environment variable names and safe development defaults.
+- `application.properties` maps environment variable names. Managed Redis/Kafka endpoints and credentials have no localhost or plaintext fallback.
 - Secret configuration has no usable production fallback.
-- `run.sh` exports every `.env` assignment with `set -a`; it does not parse, derive, validate, or override configuration values.
-- `.env` owns laptop settings: Atlas URI, Redis `localhost:6379`/database `0`, Kafka `localhost:9092`, server port `8080`, and disabled Spring Compose lifecycle.
-- For each generic dependency name, the launcher reuses running, starts existing stopped, or creates only missing through the repository's Compose file.
-- Spring automatic Compose lifecycle remains disabled.
+- `run.sh` exports `.env` and optional `.aiven/runtime.env` assignments with `set -a`, validates only required names/safe protocol expectations, resolves the Kafka CA path, and never prints secret values.
+- `.env` owns the base local configuration. Ignored `.aiven/runtime.env` may hold managed-service overrides and is loaded afterward so existing unrelated secrets need not be rewritten.
+- `.aiven/` is excluded by both Git and Docker and is the intended local home for Aiven overrides and downloaded CA material. Runtime secrets, certificate files, and provider passwords must never be committed or copied into a Docker build context/image layer.
+- Spring Boot Compose integration and repository Redis/Kafka/ZooKeeper Compose definitions are intentionally absent.
 - Backend port remains `8080` unless both repositories and deployment configs are intentionally migrated.
-- Container-only hostnames (`redis`, `kafka`) must not be used by the laptop JVM.
-- Do not duplicate Compose service definitions.
+- Local/container-only Redis or Kafka endpoints must be rejected by the launcher.
 - Validate required values at startup with clear names, not values.
 - Git ignore files must be UTF-8 and `git check-ignore .env` must pass. Untracking a secret file does not purge Git history; rotate exposed credentials and coordinate any history rewrite separately.
 

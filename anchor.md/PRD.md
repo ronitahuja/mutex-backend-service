@@ -15,7 +15,7 @@ This PRD describes required product behavior. `Architecture.md` records current 
 5. Let platform administrators manage templates, platform users, recruiters, and tenant administrators.
 6. Provide isolated, resource-bounded execution and preview environments.
 7. Provide provider-configurable AI assistance without disclosing credentials.
-8. Run locally with one command: dependency containers plus a laptop-hosted backend.
+8. Run locally with one command: a laptop-hosted backend connected securely to managed Atlas and Aiven data services.
 
 ## 3. Product principles
 
@@ -283,14 +283,15 @@ A short-lived, purpose-limited identity that can complete tenant setup but canno
 - Add issuance/verification rate limits and attempt tracking for production.
 - Store code-index chunks with project/user scope and expiry.
 - Redis failure returns a controlled availability error; it must not silently accept invalid OTP or lose authorization semantics.
-- Local development uses database `0` at `localhost:6379`.
+- Local development connects to managed Aiven Redis/Valkey with TLS and injected credentials; database defaults to `0` and no localhost fallback is allowed.
 
 ## 19. Kafka requirements
 
 - Topic configuration alone is not a user capability.
 - If asynchronous execution, recording, email, audit, or terminal events are enabled, define versioned schemas and idempotent consumers first.
 - Required operational design includes retry/backoff, dead-letter handling, consumer lag monitoring, retention, key strategy, and duplicate handling.
-- Local dual listeners remain compatible with laptop JVM and Compose containers.
+- Local JVM connectivity uses Aiven Kafka SASL over TLS with a verified CA and injected credentials.
+- Topic replication follows the managed broker policy rather than forcing the former local single-replica setting.
 
 ## 20. Email requirements
 
@@ -340,16 +341,16 @@ A short-lived, purpose-limited identity that can complete tenant setup but canno
 From a correctly configured checkout:
 
 1. `./run.sh` works from any directory.
-2. It sources and exports the trusted ignored `.env` without displaying any value; Spring fails if required configuration such as `MONGODB_URI` is absent or invalid.
-3. It reuses running Redis/Kafka/ZooKeeper containers, starts exact-name stopped containers, and creates only missing services from this repository's Compose file.
+2. It sources and exports the trusted ignored `.env` without displaying any value and fails clearly when required Atlas/Aiven configuration is missing.
+3. It starts no Redis, Kafka, or ZooKeeper container and rejects local/container endpoints for those services.
 4. It runs Spring Boot locally on `localhost:8080`.
-5. `GET /health` responds.
-6. Ctrl+C stops the backend JVM and leaves shared dependencies running.
-7. Running again reuses the dependency containers.
+5. It connects to Aiven Redis/Valkey through TLS and Aiven Kafka through SASL/TLS using a verified CA.
+6. `GET /health` responds.
+7. Ctrl+C stops only the backend JVM; managed services remain external.
 8. A stale port-8080 listener produces a clear Spring failure and is resolved by stopping the correct stale process, not by changing product configuration.
 9. `cd main && ./mvnw -q -DskipTests compile` succeeds.
 10. The test suite becomes a required gate after the documented JDK/Mongo test-environment issues are repaired.
-11. `.env` remains local and ignored, `.env.example` contains placeholders only, and no credential appears in the tracked diff.
+11. `.env` and `.aiven/` remain local, Git-ignored, and Docker-excluded; `.env.example` contains placeholders only, and no credential/certificate appears in the tracked diff or build context.
 
 ## 25. Current limitations that must remain visible
 

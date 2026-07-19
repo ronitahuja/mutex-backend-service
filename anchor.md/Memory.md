@@ -19,32 +19,31 @@ This is the first file to read when beginning work in `mutex-backend-service`. I
 - Application: `main/`, Java 21, Spring Boot 3.3.5 WebFlux.
 - Default port: `8080`.
 - Canonical startup: service-root `./run.sh`.
-- Backend runs locally on the laptop, not in Compose.
-- Compose runs only Redis, Kafka, and ZooKeeper using project/network `shared-infrastructure`.
+- Backend runs locally on the laptop.
 - MongoDB is external and requires `MONGODB_URI`.
-- Redis is exposed on `localhost:6379`, database `0`.
-- Kafka is exposed to the laptop on `localhost:9092`; broker traffic inside Compose uses `kafka:29092`.
+- Redis/Valkey must be an external Aiven TLS endpoint with injected username/password; database defaults to `0`.
+- Kafka must be an external Aiven SASL/TLS endpoint with injected username/password and the downloaded Aiven project CA.
 - The local JVM needs Docker socket access because terminal/test execution creates dynamic containers.
-- Shared infrastructure remains up after Ctrl+C and is reused.
+- No local Redis, Kafka, or ZooKeeper container is part of `./run.sh` or Spring startup.
 - If port 8080 is occupied, inspect the listener and stop only the identified stale Mutex backend process. Do not edit the server port as a workaround.
 
 ## 3. Why `run.sh` exists and what must remain true
 
-The user explicitly wants one command that starts dependencies in containers and the backend on the laptop.
+The user explicitly changed the runtime contract: one command starts the backend on the laptop and connects to managed Atlas/Aiven services; Redis, Kafka, and ZooKeeper must not run in local dependency containers.
 
 `run.sh` currently:
 
 - resolves its own directory, so it is safe from other working directories;
 - uses `set -a` to source and export the trusted shell-compatible root `.env`;
-- relies on Spring/native command failures instead of custom prerequisite or `MONGODB_URI` validation branches;
-- creates/reuses the external `redis_data` volume;
-- reuses a running exact-name Redis/Kafka/ZooKeeper container, starts it directly when stopped, or creates only the missing service with repository-owned Compose and `--no-deps`;
-- receives localhost Redis/Kafka values, Redis database `0`, port `8080`, and Spring Compose-disable behavior directly from `.env`;
+- optionally sources ignored `.aiven/runtime.env` afterward so Aiven values override base settings without exposing or rewriting other local secrets;
+- validates required configuration names without displaying values;
+- rejects localhost/container Redis and Kafka endpoints;
+- requires Redis TLS, Kafka `SASL_SSL`, and a readable Aiven Kafka CA PEM;
+- resolves a relative Kafka truststore path from the repository root;
+- performs no Docker Compose or dependency-container action;
 - uses `exec` to run `./mvnw spring-boot:run` from `main/`.
 
-Do not re-add a backend service to the development Compose file. Do not stop/remove shared infrastructure automatically when the local JVM exits.
-
-The launcher is intentionally only 28 lines. Do not reintroduce URI parsing, environment-key loops, health orchestration, or duplicated prerequisite checks unless a verified requirement cannot be handled by the environment, Compose, Spring, or native command errors.
+Do not restore repository Redis/Kafka/ZooKeeper Compose files or Spring Boot Compose integration unless the user explicitly reverses the managed-service decision. Dynamic IDE execution containers remain separate and still use Docker Java.
 
 ## 4. Current delivered capability map
 
@@ -99,9 +98,15 @@ The launcher is intentionally only 28 lines. Do not reintroduce URI parsing, env
 
 ## 5. Recent work and decisions to preserve
 
-- The local development model was changed from full `docker compose up` to a local JVM plus dependency-only containers.
-- The backend service was removed from the development Compose stack.
-- `run.sh` is the canonical minimal orchestrator: export trusted `.env`, reconcile running/stopped/missing shared containers, then `exec` Maven.
+- The local development model now runs only the Spring Boot JVM locally and uses MongoDB Atlas, Aiven Redis/Valkey, and Aiven Kafka.
+- Repository Compose definitions for Redis/Kafka/ZooKeeper and the Spring Boot Compose runtime dependency were removed.
+- `run.sh` is the canonical launcher: export trusted `.env`, validate external TLS/SASL configuration without printing values, then `exec` Maven.
+- Kafka topic declarations no longer force the local-only replication factor `1`; Aiven controls replication.
+- The active Aiven plan allows at most two partitions per user topic. The four formerly three-partition declarations were reduced to two; `otp.email` remains one partition.
+- The supplied Kafka endpoint presented an Aiven project CA, which the default laptop trust store rejected. The user-supplied CA is now stored at ignored `.aiven/kafka-ca.pem`; TLS verification must never be disabled.
+- Aiven Redis/Valkey details are installed in ignored `.aiven/runtime.env`; verified TLS plus authenticated `PING` returned `PONG` without displaying the password.
+- The supplied Kafka CA is installed at the configured ignored path and verified against the endpoint. Kafka TLS and SASL login succeed.
+- Root `.gitignore` and `.dockerignore` both exclude `.aiven/`; tracked-file scans contain no Aiven password or credential-bearing Redis URI.
 - The repository's `.gitignore` was malformed UTF-16, so Git ignored its apparent `.env` rule and the secret file was tracked. It has been converted to UTF-8, `.env` is removed from the current index but preserved locally, and a placeholder-only `.env.example` now documents the supported keys.
 - Historical `.env` revisions remain in Git history. All Mongo, JWT, AWS, OpenAI, mail, encryption, and other credentials that were ever real in that file must be rotated; history rewriting is intentionally not performed as part of a normal launcher change.
 - A previous port-8080 conflict was treated correctly as a stale-process issue; configuration was not changed to hide it.
@@ -144,7 +149,7 @@ The launcher is intentionally only 28 lines. Do not reintroduce URI parsing, env
 - Execution containers use `/workspace`, TTY, attached streams, bridge network, memory limit, CPU quota, and random host mappings for ports 3000, 5173, 8080, and 4200.
 - Prebuilt template images are treated differently from archive-extracted generic images.
 - Scheduled cleanup runs every five minutes and expires idle sessions using configured minutes.
-- Compose infrastructure and dynamic execution containers are separate ownership domains.
+- Managed data infrastructure and dynamic local execution containers are separate ownership domains.
 - `docker.network-mode=none` may exist as a property, but current container creation explicitly uses `bridge`; do not claim network isolation.
 - The command allowlist includes powerful tools and `rm`; command approval is not a real sandbox.
 - Preview forwarding resolves a mapped host port from the active terminal container.
@@ -152,10 +157,11 @@ The launcher is intentionally only 28 lines. Do not reintroduce URI parsing, env
 ## 9. Verification baseline
 
 - `cd main && ./mvnw -q -DskipTests compile` passed in the 2026-07 audit.
-- After the launcher simplification, `bash -n run.sh`, `bash -n .env`, `bash -n .env.example`, trusted `.env` export assertions, `docker compose config --quiet`, `git diff --check`, and `git check-ignore -q .env` all passed.
-- `run.sh` is 28 lines and produced no Docker start/Compose action for the already-running exact-name dependencies during static/runtime inspection.
-- ZooKeeper, Kafka, and Redis were each `running|healthy`; no duplicate infrastructure container was created.
-- `cd main && ./mvnw -q -DskipTests compile` passed after `server.port` and Spring Compose enablement were mapped to environment variables.
+- Previous local-container verification is obsolete after the Aiven migration.
+- `bash -n run.sh`, placeholder `.env.example` syntax, Git/Docker exclusion of `.env`/`.aiven`, tracked credential scans, `git diff --check`, Maven compile, and launcher rejection of incomplete/local configuration pass.
+- Aiven Redis/Valkey TLS, authentication, and `PING` are verified.
+- Aiven Kafka CA verification and SCRAM-SHA-256 SASL login are verified. Initial topic creation exposed the plan's two-partition maximum; declarations were corrected and the subsequent startup succeeded.
+- `./run.sh` started the JVM on port `8080`; `/health` returned `200 UP` before and after stopping the legacy local Redis, Kafka, and ZooKeeper containers. The process was intentionally left running for the user.
 - Port 8080 was already owned by a Java process whose classpath and entry point identify this repository's Mutex backend; `GET /health` returned `200` with status `UP`. That live user process was preserved, so a second end-to-end launcher instance was intentionally not started.
 - Existing test classes cover application context, terminal WebSocket handler, and Docker terminal service.
 - `./mvnw test` is not currently green in the audited environment:
@@ -239,7 +245,7 @@ Highest-priority production work is to close these boundaries before adding more
 - Admin: `admin/**`, logo/project storage, frontend admin API/routes.
 - Terminal/preview: `terminal/**`, Docker configuration, frontend terminal/preview clients.
 - AI: `ai/**`, encrypted recruiter settings, frontend copilot.
-- Runtime: root `run.sh`, root Compose, `main/compose.yaml`, `application.properties`.
+- Runtime: root `run.sh`, `.env.example`, ignored `.env` and `.aiven/`, `application.properties`, `KafkaConfig`, and Aiven connection material.
 - Product logo/title/favicon/manifest: sibling frontend `index.html`, `public/`, `scripts/generate-favicon.mjs`, and frontend anchors. Backend `/api/public/logos/**` remains tenant-logo-only.
 
 ## 14. Safe completion checklist for future backend jobs

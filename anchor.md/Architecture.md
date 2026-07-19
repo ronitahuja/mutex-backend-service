@@ -14,7 +14,7 @@ This file is the technical map of `mutex-backend-service`. Read it before changi
 - Default local origin: `http://localhost:8080`.
 - API style: reactive REST plus SSE and WebSocket channels.
 - Persistence: MongoDB Atlas through reactive Spring Data.
-- Shared local infrastructure: Redis, Kafka, and ZooKeeper in Docker Compose.
+- Managed infrastructure: MongoDB Atlas plus Aiven Redis/Valkey and Aiven Kafka over TLS.
 - Dynamic workload infrastructure: per-session execution containers created through the laptop Docker daemon.
 
 ## 2. Technology inventory
@@ -36,11 +36,11 @@ This file is the technical map of `mutex-backend-service`. Read it before changi
 | Archive handling | Apache Commons Compress and ZIP APIs |
 | JSON | Jackson |
 | Boilerplate reduction | Lombok |
-| Local development | Maven wrapper, Docker Compose, optional DevTools |
+| Local development | Maven wrapper, external managed data services, optional DevTools |
 
 ## 3. Local runtime topology
 
-The backend itself runs on the laptop. Compose must not run a second backend instance.
+The backend itself runs on the laptop. MongoDB, Redis/Valkey, and Kafka are managed external services; no repository Compose stack is part of normal startup.
 
 ```text
 Browser / mutex-web-service
@@ -50,23 +50,21 @@ Browser / mutex-web-service
 localhost:8080 — local Spring Boot JVM
        |            |             |             |
        v            v             v             v
- MongoDB Atlas  Redis :6379   Kafka :9092   Docker socket
-                                     |             |
-                                     v             v
-                               ZooKeeper       execution containers
+ MongoDB Atlas  Aiven Valkey   Aiven Kafka   Docker socket
+                  TLS           SASL/TLS          |
+                                                  v
+                                         execution containers
 ```
 
-- `run.sh` uses `set -a`, sources the trusted shell-compatible service-root `.env`, and restores `set +a`; every assignment is therefore exported to Maven/Spring.
-- `.env` directly supplies `MONGODB_URI`, localhost Redis/Kafka endpoints, Redis database `0`, backend port `8080`, and the Spring Compose-disable flag. The launcher performs no dotenv parsing, transformation, or custom validation.
-- MongoDB remains external Atlas and is not part of the Compose stack; missing or invalid `MONGODB_URI` fails naturally during Spring configuration/connection.
-- It creates or reuses the external `redis_data` volume.
-- For exact generic names `zookeeper`, `kafka`, and `redis`, it does nothing when the container is running, uses `docker start` when it exists but is stopped, and uses this repository's Compose definition with `up -d --no-deps` only when it is missing.
-- It deliberately contains no health-restart/polling layer or branch-heavy Docker/Maven preflight logic; `set -Eeuo pipefail` and native command failures keep behavior explicit and compact.
+- `run.sh` uses `set -a`, sources the trusted shell-compatible service-root `.env`, then optionally sources ignored `.aiven/runtime.env`, and restores `set +a`; later Aiven overrides are exported to Maven/Spring without modifying or printing the base file.
+- `.env` supplies all managed-service endpoints and credentials. `run.sh` validates required variable names without printing values, rejects local Redis/Kafka endpoints, requires Redis TLS and Kafka `SASL_SSL`, and validates a readable Kafka CA certificate.
+- Relative `KAFKA_SSL_TRUSTSTORE_LOCATION` values are resolved from the service root before Maven starts. The intended untracked files are `.aiven/runtime.env` and `.aiven/kafka-ca.pem`; `.aiven/` is excluded by both `.gitignore` and `.dockerignore` so credentials/certificates cannot enter commits or Docker build contexts.
+- MongoDB remains external Atlas. Redis/Valkey uses host, port, username, password, database, and TLS settings. Kafka uses bootstrap servers, username/password SASL, mechanism, security protocol, and PEM truststore settings.
+- The supplied Aiven Kafka endpoint presents an Aiven project CA rather than a CA trusted by the laptop JVM. The Aiven `ca.pem` is therefore required; disabling TLS verification is not an accepted workaround.
+- `docker-compose.yml`, `main/compose.yaml`, and the Spring Boot Compose runtime dependency were removed. `run.sh` does not inspect, start, stop, or create Redis, Kafka, or ZooKeeper containers.
 - It changes into `main/` and uses `exec ./mvnw spring-boot:run`, so terminal signals reach Spring Boot.
-- Ctrl+C stops the local JVM but intentionally leaves shared dependency containers running for reuse.
-- `docker-compose.yml` owns only infrastructure. `main/compose.yaml` includes the root definition to prevent duplicate configuration.
-- The Compose project and network are named `shared-infrastructure`.
-- Kafka advertises `localhost:9092` to the laptop and `kafka:29092` inside Compose.
+- Ctrl+C stops only the local JVM. Managed Aiven/Atlas services continue independently.
+- Dynamic project execution still uses the local Docker daemon through Docker Java; removing dependency containers does not remove the IDE terminal/execution-container requirement.
 - Port `8080` conflicts are operational state. Identify and stop the stale listener; do not silently move the backend or edit application contracts to evade the conflict.
 
 ## 4. Bootstrap and request lifecycle
@@ -361,19 +359,25 @@ Ownership must be checked from the authenticated identity, never accepted from a
 - OTP length defaults to six digits; expiry defaults to ten minutes.
 - Successful verification deletes the OTP.
 - Redis also supports code-index chunk data.
-- The local database index is `0`.
+- Runtime connects to Aiven Redis/Valkey through TLS using injected host, port, username, password, and database configuration.
+- Database index defaults to `0`; no local Redis fallback remains in `application.properties`.
 
 ### Kafka
 
 Configured topics are:
 
-- `terminal.output` — 3 partitions.
-- `code.execution` — 3 partitions.
-- `execution.result` — 3 partitions.
-- `recording.chunk` — 3 partitions.
+- `terminal.output` — 2 partitions.
+- `code.execution` — 2 partitions.
+- `execution.result` — 2 partitions.
+- `recording.chunk` — 2 partitions.
 - `otp.email` — 1 partition.
 
 The present audit found configuration/topic beans but no active producer/consumer business pipeline. Treat Kafka-backed processing as configured infrastructure, not a delivered event-driven feature.
+
+- Kafka connectivity uses Aiven SASL over TLS. `SCRAM-SHA-256` is the default mechanism, and the project CA is loaded as a PEM truststore.
+- Topic declarations specify partition counts but no longer force replication factor `1`; the managed broker's replication policy is authoritative.
+- The selected Aiven service plan enforces a maximum of two partitions per user topic. Application declarations must stay within that limit unless the service plan changes.
+- `spring.kafka.admin.fail-fast=true` makes invalid authentication, CA, or broker configuration visible during startup.
 
 ### Email
 
@@ -407,8 +411,8 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 Configuration sources, in precedence order, are environment variables and `application.properties` defaults. Important names include:
 
 - `MONGODB_URI`.
-- Redis host, port, password/database settings.
-- `KAFKA_BOOTSTRAP_SERVERS` and Kafka consumer-group/serializer settings.
+- `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_DATABASE`, and `REDIS_SSL_ENABLED`.
+- `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SSL_TRUSTSTORE_LOCATION`, and `KAFKA_SSL_TRUSTSTORE_TYPE`.
 - JWT secret and expiration.
 - encryption key.
 - SMTP host, port, username, password, and sender settings.
@@ -440,7 +444,8 @@ Do not mask these discrepancies in documentation. Any repair must update both re
 - Compile: `cd main && ./mvnw -q -DskipTests compile`.
 - Tests: `cd main && ./mvnw test`.
 - Existing tests include application context, terminal WebSocket handler, and Docker terminal service tests.
-- A compile passed after the 2026-07 launcher/property changes; shell syntax, trusted `.env` export, Compose config, ignore behavior, and healthy exact-name shared containers were also verified.
+- Shell syntax, Maven compile, Git/Docker ignore checks for secret/certificate paths, placeholder-only `.env.example`, and launcher validation pass. Aiven Redis/Valkey completed verified TLS, authentication, and `PONG`; Aiven Kafka completed CA verification and SASL login; topic initialization succeeded after respecting the two-partition plan limit.
+- `./run.sh` started the local JVM on port `8080`, `/health` returned `200 UP`, and health remained `UP` after the old local Redis/Kafka/ZooKeeper containers were stopped.
 - An already-running Mutex JVM owned port 8080 and returned `200 UP` from `/health`; it was not stopped or duplicated merely to retest the launcher.
 - Full tests are not currently a reliable green gate on the audited Oracle JDK 21 machine: Mockito inline/Byte Buddy self-attachment fails, and the context test can fail when `MONGODB_URI` is missing or invalid.
 - For endpoint work, verify security status, validation, response shape, owner isolation, and sibling frontend usage.
@@ -487,7 +492,7 @@ Do not mask these discrepancies in documentation. Any repair must update both re
 | Terminal/preview | `terminal`, `DockerTerminalService` | Docker config, WS/SSE security, frontend terminal |
 | AI | `ai`, recruiter LLM settings | encryption, provider configs, frontend copilot |
 | Recording | `recruiter`, storage | security exceptions, frontend recorder |
-| Infrastructure | `run.sh`, Compose, properties | README and all anchor startup references |
+| Infrastructure | `run.sh`, `.env.example`, ignored `.aiven/`, properties | all anchor startup references and managed-service policy |
 
 ## 20. Documentation maintenance rule
 

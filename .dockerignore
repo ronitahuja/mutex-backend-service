@@ -4,3 +4,4 @@ main/target/
 *.md
 docs/
 .env
+.aiven/

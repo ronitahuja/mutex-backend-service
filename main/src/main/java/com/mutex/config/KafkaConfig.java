@@ -15,26 +15,26 @@ public class KafkaConfig {
 
     @Bean
     public NewTopic terminalOutputTopic() {
-        return TopicBuilder.name(TOPIC_TERMINAL_OUTPUT).partitions(3).replicas(1).build();
+        return TopicBuilder.name(TOPIC_TERMINAL_OUTPUT).partitions(2).build();
     }
 
     @Bean
     public NewTopic codeExecutionTopic() {
-        return TopicBuilder.name(TOPIC_CODE_EXECUTION).partitions(3).replicas(1).build();
+        return TopicBuilder.name(TOPIC_CODE_EXECUTION).partitions(2).build();
     }
 
     @Bean
     public NewTopic executionResultTopic() {
-        return TopicBuilder.name(TOPIC_EXECUTION_RESULT).partitions(3).replicas(1).build();
+        return TopicBuilder.name(TOPIC_EXECUTION_RESULT).partitions(2).build();
     }
 
     @Bean
     public NewTopic recordingChunkTopic() {
-        return TopicBuilder.name(TOPIC_RECORDING_CHUNK).partitions(3).replicas(1).build();
+        return TopicBuilder.name(TOPIC_RECORDING_CHUNK).partitions(2).build();
     }
 
     @Bean
     public NewTopic otpEmailTopic() {
-        return TopicBuilder.name(TOPIC_OTP_EMAIL).partitions(1).replicas(1).build();
+        return TopicBuilder.name(TOPIC_OTP_EMAIL).partitions(1).build();
     }
 }
