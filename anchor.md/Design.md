@@ -403,6 +403,8 @@ Before changing a route, method, body, response, role, stream format, or status:
 
 Browser identity is outside the backend API contract: the sibling frontend owns the canonical Mutex logo, document title, favicon/ICO/touch icons, and web manifest. Backend public-logo routes are exclusively for tenant organization assets. Do not add a backend favicon/static-brand endpoint or change CORS/security/storage to work around browser icon caching.
 
+Frontend-only static cleanup requires no backend source change when a repository-wide reference audit proves the files are unused and the frontend production build plus backend health remain green. Never move backend credentials or managed-service CA material into frontend assets as part of such cleanup.
+
 Known drift is listed in `Architecture.md` and `Memory.md`; do not add new drift.
 
 ## 28. Definition of a correctly designed backend change

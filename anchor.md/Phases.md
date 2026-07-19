@@ -322,6 +322,7 @@ Documented boundary already established:
 
 - Mutex document title, favicon/ICO/touch icons, manifest, and canonical product logo remain frontend-owned static assets; tenant-logo APIs are a separate backend concern.
 - The user's stale browser favicon observation does not require a backend endpoint or runtime/configuration change.
+- The frontend's audited legacy-asset cleanup preserved its canonical logo/generated icons, passed its production build, and required no backend API change; backend health remained `UP`.
 
 Gate:
 

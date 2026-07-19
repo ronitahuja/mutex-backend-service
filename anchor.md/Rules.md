@@ -268,6 +268,7 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 - Keep known debt visible until verified fixed.
 - Update frontend anchors too when its consumer or behavior changes.
 - Keep product browser identity in the frontend repository. Do not add a backend favicon route, repurpose tenant-logo storage, or change backend runtime/security configuration to address a browser favicon cache issue.
+- A frontend-only static asset cleanup does not authorize backend changes. Verify frontend references/build and backend health, and never copy backend `.env`/`.aiven` credentials or certificates into the frontend repository.
 
 ## 24. Absolute prohibitions
 

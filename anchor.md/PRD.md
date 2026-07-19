@@ -311,6 +311,7 @@ A short-lived, purpose-limited identity that can complete tenant setup but canno
 - Changes are checked against `mutex-web-service` before merge.
 - Route, method, body, response, role, and token transport must match actual browser capabilities.
 - Mutex product branding, browser title, favicon, touch icons, and installed-app manifest are frontend-owned static concerns. The backend must not introduce a competing product-logo endpoint; `/api/public/logos/**` is only for tenant-uploaded organization logos.
+- Removing verified-unused frontend starter/debug assets must not change backend routes, public logo storage, API contracts, or managed-service configuration; cross-service health/build checks remain required.
 
 ## 22. Security and privacy non-functional requirements
 

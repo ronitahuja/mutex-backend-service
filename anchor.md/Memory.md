@@ -118,6 +118,8 @@ Do not restore repository Redis/Kafka/ZooKeeper Compose files or Spring Boot Com
 - The frontend live server returned byte-verified generated icon files, but the user's target browser continued showing a stale favicon; the user chose to defer further cache investigation.
 - Product browser identity is frontend-owned. Do not add backend favicon routes, change backend ports/CORS, or reuse tenant-logo storage to address that client-cache behavior.
 - The backend source/runtime remains unchanged by the browser-identity work; this handoff updates documentation only.
+- The sibling frontend's five pending deletions were audited as unused legacy/static artifacts, not active product assets. Its production build passes, its live Vite HTML is current, and its full lint remains the documented pre-existing 116-error/17-warning baseline.
+- Cross-service verification after the frontend cleanup: backend `/health` remains `200 UP` on port `8080` with Aiven Redis/Kafka, and no backend credential or CA file entered the frontend repository.
 
 ## 6. API facts future work must remember
 

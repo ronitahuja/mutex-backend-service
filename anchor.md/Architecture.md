@@ -405,6 +405,8 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 - Frontend browser icons are generated into its `public/` directory as dedicated PNG, ICO, Apple touch, and web-manifest assets. This backend does not serve or transform those files.
 - `/api/public/logos/**` exposes tenant-uploaded organization logos only. Never use tenant logo storage, backend static-resource mapping, or an API response as a workaround for a browser favicon cache issue.
 - During the latest verification, the frontend dev server returned the correct generated Mutex icon bytes but the user's browser continued showing an older cached favicon. That client-cache observation is deferred and requires no backend change.
+- The frontend removed only audited, unreferenced legacy assets (`favicon.svg`, a standalone explorer debug page, and unused starter/hero graphics). Its generated Mutex icon set and canonical `src/assets/logo.png` remain intact; no backend route or storage behavior changed.
+- After that cleanup, the frontend production build passed and the running Vite server returned current Mutex bootstrap HTML while this backend returned `200 UP` on the managed Atlas/Aiven runtime.
 
 ## 15. Configuration contract
 
