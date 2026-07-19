@@ -28,17 +28,23 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 - `./run.sh` is the canonical developer entry point.
 - Spring Boot runs locally on the laptop at port `8080`.
 - Docker Compose runs Redis, Kafka, and ZooKeeper only.
-- MongoDB comes from required `MONGODB_URI`; do not add a local Mongo container unless explicitly requested.
+- Source and export only the trusted ignored shell-compatible `.env`; keep `run.sh` limited to environment export, shared-container startup, and Maven handoff.
+- MongoDB comes from `MONGODB_URI` in `.env`; do not add a local Mongo container unless explicitly requested.
+- Keep `SERVER_PORT=8080`, `REDIS_HOST=localhost`, `REDIS_PORT=6379`, `REDIS_DATABASE=0`, `KAFKA_BOOTSTRAP_SERVERS=localhost:9092`, and `SPRING_DOCKER_COMPOSE_ENABLED=false` in `.env`, not hardcoded launcher exports.
 - Keep Spring automatic Compose lifecycle disabled.
 - Use laptop addresses `localhost:6379` and `localhost:9092`; do not give the local JVM container-only hostnames.
 - Keep Kafka's internal listener `kafka:29092` for container traffic.
 - Keep dependency containers reusable after backend shutdown.
+- Reuse an exact-name running container, `docker start` an existing stopped one, and use this repository's Compose with `--no-deps` only to create a missing service.
 - A port-8080 conflict is resolved by identifying/stopping the exact stale process, not by changing the product port.
 - Do not auto-kill an unidentified process.
 
 ## 4. Secrets and configuration rules
 
 - Never display, log, copy, commit, or document `.env` values.
+- Keep `.env` ignored and untracked; verify with `git check-ignore -q .env`. Track only placeholder values in `.env.example`.
+- Keep `.gitignore` UTF-8 so Git applies its rules.
+- Treat any credential previously committed in `.env` as exposed and rotate it. Do not rewrite shared Git history without explicit coordination.
 - Never hardcode JWT secrets, encryption keys, SMTP credentials, Mongo URIs, LLM keys, OTPs, or passwords.
 - Refer to secret settings by environment-variable name only.
 - Production-relevant secrets must be required and validated at startup; development fallbacks are debt, not precedent.

@@ -356,15 +356,19 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 
 ## 25. Configuration design
 
-- `.env` is local-only and untracked.
+- `.env` is a trusted local shell-compatible file, ignored and untracked; URI or values containing shell metacharacters must be quoted.
+- `.env.example` is the tracked placeholder-only contract. Never place a working provider URI, password, token, access key, or encryption key in it.
 - `application.properties` maps environment variable names and safe development defaults.
 - Secret configuration has no usable production fallback.
-- `run.sh` owns local dependency bootstrapping and laptop-host overrides.
+- `run.sh` exports every `.env` assignment with `set -a`; it does not parse, derive, validate, or override configuration values.
+- `.env` owns laptop settings: Atlas URI, Redis `localhost:6379`/database `0`, Kafka `localhost:9092`, server port `8080`, and disabled Spring Compose lifecycle.
+- For each generic dependency name, the launcher reuses running, starts existing stopped, or creates only missing through the repository's Compose file.
 - Spring automatic Compose lifecycle remains disabled.
 - Backend port remains `8080` unless both repositories and deployment configs are intentionally migrated.
 - Container-only hostnames (`redis`, `kafka`) must not be used by the laptop JVM.
 - Do not duplicate Compose service definitions.
 - Validate required values at startup with clear names, not values.
+- Git ignore files must be UTF-8 and `git check-ignore .env` must pass. Untracking a secret file does not purge Git history; rotate exposed credentials and coordinate any history rewrite separately.
 
 ## 26. Testing standard
 

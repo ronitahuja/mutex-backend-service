@@ -19,7 +19,8 @@ Delivered:
 - Reactive MongoDB, Redis, WebFlux, security, validation, mail, Kafka, Docker, and OpenAPI dependencies.
 - Dependency-only Compose stack for Redis, Kafka, and ZooKeeper.
 - Local laptop-hosted Spring Boot process on port 8080.
-- Root `run.sh` that validates prerequisites, parses `.env` safely, requires Mongo URI, creates Redis volume, starts/reuses dependencies, and execs Maven.
+- Minimal root `run.sh` that exports trusted shell-compatible `.env`, creates the Redis volume if absent, reuses running dependencies, starts stopped ones, creates only missing ones, and execs Maven.
+- UTF-8 `.gitignore` that actually ignores local `.env`, plus a tracked placeholder-only `.env.example` configuration contract.
 - Shared Compose project/network and dual Kafka listeners.
 - Spring Compose lifecycle disabled for local backend.
 
@@ -28,6 +29,7 @@ Remaining:
 - Add dependency-aware readiness and richer metrics.
 - Document supported Docker/JDK versions in primary README if missing.
 - Make startup validation reject insecure production secrets.
+- Rotate every credential that appeared in previously tracked `.env` revisions; consider a coordinated history purge only after all consumers have rotated.
 - Add a safe diagnostic helper for an occupied port without auto-killing unrelated processes.
 
 Gate:

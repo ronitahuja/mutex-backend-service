@@ -340,8 +340,8 @@ A short-lived, purpose-limited identity that can complete tenant setup but canno
 From a correctly configured checkout:
 
 1. `./run.sh` works from any directory.
-2. It requires `MONGODB_URI` without displaying its value.
-3. It starts/reuses healthy Redis, Kafka, and ZooKeeper containers.
+2. It sources and exports the trusted ignored `.env` without displaying any value; Spring fails if required configuration such as `MONGODB_URI` is absent or invalid.
+3. It reuses running Redis/Kafka/ZooKeeper containers, starts exact-name stopped containers, and creates only missing services from this repository's Compose file.
 4. It runs Spring Boot locally on `localhost:8080`.
 5. `GET /health` responds.
 6. Ctrl+C stops the backend JVM and leaves shared dependencies running.
@@ -349,6 +349,7 @@ From a correctly configured checkout:
 8. A stale port-8080 listener produces a clear Spring failure and is resolved by stopping the correct stale process, not by changing product configuration.
 9. `cd main && ./mvnw -q -DskipTests compile` succeeds.
 10. The test suite becomes a required gate after the documented JDK/Mongo test-environment issues are repaired.
+11. `.env` remains local and ignored, `.env.example` contains placeholders only, and no credential appears in the tracked diff.
 
 ## 25. Current limitations that must remain visible
 

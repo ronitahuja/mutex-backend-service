@@ -56,13 +56,12 @@ localhost:8080 — local Spring Boot JVM
                                ZooKeeper       execution containers
 ```
 
-- `run.sh` validates Docker, Docker Compose, the Docker engine, the Compose file, and `main/mvnw`.
-- It reads the service-root `.env` without evaluating shell commands.
-- `MONGODB_URI` is required; MongoDB is not part of the Compose stack.
+- `run.sh` uses `set -a`, sources the trusted shell-compatible service-root `.env`, and restores `set +a`; every assignment is therefore exported to Maven/Spring.
+- `.env` directly supplies `MONGODB_URI`, localhost Redis/Kafka endpoints, Redis database `0`, backend port `8080`, and the Spring Compose-disable flag. The launcher performs no dotenv parsing, transformation, or custom validation.
+- MongoDB remains external Atlas and is not part of the Compose stack; missing or invalid `MONGODB_URI` fails naturally during Spring configuration/connection.
 - It creates or reuses the external `redis_data` volume.
-- It starts or reuses `zookeeper`, `kafka`, and `redis`; an unhealthy dependency is restarted.
-- It exports laptop-safe endpoints: Redis `localhost:6379`, database `0`, and Kafka `localhost:9092`.
-- It defaults `SERVER_PORT` to `8080` and disables Spring's automatic Compose lifecycle.
+- For exact generic names `zookeeper`, `kafka`, and `redis`, it does nothing when the container is running, uses `docker start` when it exists but is stopped, and uses this repository's Compose definition with `up -d --no-deps` only when it is missing.
+- It deliberately contains no health-restart/polling layer or branch-heavy Docker/Maven preflight logic; `set -Eeuo pipefail` and native command failures keep behavior explicit and compact.
 - It changes into `main/` and uses `exec ./mvnw spring-boot:run`, so terminal signals reach Spring Boot.
 - Ctrl+C stops the local JVM but intentionally leaves shared dependency containers running for reuse.
 - `docker-compose.yml` owns only infrastructure. `main/compose.yaml` includes the root definition to prevent duplicate configuration.
@@ -420,6 +419,8 @@ Configuration sources, in precedence order, are environment variables and `appli
 
 Never paste `.env` values into anchors, source, test fixtures, commits, or logs. The repository currently contains development fallbacks for JWT/encryption secrets; these are unsafe for production and must be replaced by required secret injection and startup validation.
 
+The local `.env` is ignored and must remain untracked. `.env.example` is the tracked shell-compatible template and contains placeholders only. The repository previously tracked `.env` because `.gitignore` was encoded as UTF-16 and Git did not apply its rule; removing the file from the current index does not remove earlier values from Git history, so every credential that appeared there must be rotated and any history rewrite must be a separate coordinated operation.
+
 ## 16. Cross-service API contract mismatches
 
 The sibling `mutex-web-service` currently expects several routes or methods that this backend does not implement:
@@ -439,7 +440,8 @@ Do not mask these discrepancies in documentation. Any repair must update both re
 - Compile: `cd main && ./mvnw -q -DskipTests compile`.
 - Tests: `cd main && ./mvnw test`.
 - Existing tests include application context, terminal WebSocket handler, and Docker terminal service tests.
-- A compile passed during the 2026-07 audit.
+- A compile passed after the 2026-07 launcher/property changes; shell syntax, trusted `.env` export, Compose config, ignore behavior, and healthy exact-name shared containers were also verified.
+- An already-running Mutex JVM owned port 8080 and returned `200 UP` from `/health`; it was not stopped or duplicated merely to retest the launcher.
 - Full tests are not currently a reliable green gate on the audited Oracle JDK 21 machine: Mockito inline/Byte Buddy self-attachment fails, and the context test can fail when `MONGODB_URI` is missing or invalid.
 - For endpoint work, verify security status, validation, response shape, owner isolation, and sibling frontend usage.
 - For Docker work, verify cleanup, port mapping, resource limits, session ownership, and failure cleanup.

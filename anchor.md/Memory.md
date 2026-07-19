@@ -35,15 +35,16 @@ The user explicitly wants one command that starts dependencies in containers and
 `run.sh` currently:
 
 - resolves its own directory, so it is safe from other working directories;
-- validates Docker CLI, Compose, daemon availability, Compose definition, and Maven wrapper;
-- parses root `.env` without `eval`;
-- fails clearly when `MONGODB_URI` is absent;
+- uses `set -a` to source and export the trusted shell-compatible root `.env`;
+- relies on Spring/native command failures instead of custom prerequisite or `MONGODB_URI` validation branches;
 - creates/reuses the external `redis_data` volume;
-- starts or reuses Redis/Kafka/ZooKeeper and restarts unhealthy containers;
-- exports localhost Redis/Kafka values and disables Spring Compose lifecycle;
+- reuses a running exact-name Redis/Kafka/ZooKeeper container, starts it directly when stopped, or creates only the missing service with repository-owned Compose and `--no-deps`;
+- receives localhost Redis/Kafka values, Redis database `0`, port `8080`, and Spring Compose-disable behavior directly from `.env`;
 - uses `exec` to run `./mvnw spring-boot:run` from `main/`.
 
 Do not re-add a backend service to the development Compose file. Do not stop/remove shared infrastructure automatically when the local JVM exits.
+
+The launcher is intentionally only 28 lines. Do not reintroduce URI parsing, environment-key loops, health orchestration, or duplicated prerequisite checks unless a verified requirement cannot be handled by the environment, Compose, Spring, or native command errors.
 
 ## 4. Current delivered capability map
 
@@ -100,7 +101,9 @@ Do not re-add a backend service to the development Compose file. Do not stop/rem
 
 - The local development model was changed from full `docker compose up` to a local JVM plus dependency-only containers.
 - The backend service was removed from the development Compose stack.
-- `run.sh` became the canonical orchestrator and was hardened to reuse healthy shared services.
+- `run.sh` is the canonical minimal orchestrator: export trusted `.env`, reconcile running/stopped/missing shared containers, then `exec` Maven.
+- The repository's `.gitignore` was malformed UTF-16, so Git ignored its apparent `.env` rule and the secret file was tracked. It has been converted to UTF-8, `.env` is removed from the current index but preserved locally, and a placeholder-only `.env.example` now documents the supported keys.
+- Historical `.env` revisions remain in Git history. All Mongo, JWT, AWS, OpenAI, mail, encryption, and other credentials that were ever real in that file must be rotated; history rewriting is intentionally not performed as part of a normal launcher change.
 - A previous port-8080 conflict was treated correctly as a stale-process issue; configuration was not changed to hide it.
 - Profile display-name updates were added to support the frontend account menu/edit-profile modal.
 - `/api/auth/me` remains an authenticated exact matcher before the broad public `/api/auth/**` matcher.
@@ -149,6 +152,11 @@ Do not re-add a backend service to the development Compose file. Do not stop/rem
 ## 9. Verification baseline
 
 - `cd main && ./mvnw -q -DskipTests compile` passed in the 2026-07 audit.
+- After the launcher simplification, `bash -n run.sh`, `bash -n .env`, `bash -n .env.example`, trusted `.env` export assertions, `docker compose config --quiet`, `git diff --check`, and `git check-ignore -q .env` all passed.
+- `run.sh` is 28 lines and produced no Docker start/Compose action for the already-running exact-name dependencies during static/runtime inspection.
+- ZooKeeper, Kafka, and Redis were each `running|healthy`; no duplicate infrastructure container was created.
+- `cd main && ./mvnw -q -DskipTests compile` passed after `server.port` and Spring Compose enablement were mapped to environment variables.
+- Port 8080 was already owned by a Java process whose classpath and entry point identify this repository's Mutex backend; `GET /health` returned `200` with status `UP`. That live user process was preserved, so a second end-to-end launcher instance was intentionally not started.
 - Existing test classes cover application context, terminal WebSocket handler, and Docker terminal service.
 - `./mvnw test` is not currently green in the audited environment:
   - Mockito inline/Byte Buddy cannot self-attach on the Oracle JDK 21 setup.
