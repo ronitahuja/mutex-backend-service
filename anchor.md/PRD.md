@@ -351,7 +351,7 @@ From a correctly configured checkout:
 8. A stale port-8080 listener produces a clear Spring failure and is resolved by stopping the correct stale process, not by changing product configuration.
 9. `cd main && ./mvnw -q -DskipTests compile` succeeds.
 10. The test suite becomes a required gate after the documented JDK/Mongo test-environment issues are repaired.
-11. `.env` and `.aiven/` remain local, Git-ignored, and Docker-excluded; `.env.example` contains placeholders only, and no credential/certificate appears in the tracked diff or build context.
+11. `.env` remains local, Git-ignored, and Docker-excluded; it is the only local runtime configuration source and may contain the Kafka CA only as `KAFKA_CA_CERT_BASE64`. `.env.example` contains placeholders only, and no credential, encoded CA, or generated certificate appears in the tracked diff or build context.
 
 ## 25. Current limitations that must remain visible
 

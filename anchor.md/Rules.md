@@ -28,11 +28,11 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 - `./run.sh` is the canonical developer entry point.
 - Spring Boot runs locally on the laptop at port `8080`.
 - Redis/Valkey and Kafka run on Aiven; no local Redis, Kafka, or ZooKeeper dependency container belongs to the normal workflow.
-- Source and export only trusted ignored shell-compatible `.env` and optional `.aiven/runtime.env`; load the Aiven override second and keep `run.sh` limited to environment validation, CA-path resolution, and Maven handoff.
+- Source and export only the trusted ignored shell-compatible `.env`; do not restore a secondary runtime override file or directory.
 - MongoDB comes from `MONGODB_URI` in `.env`; do not add a local Mongo container unless explicitly requested.
-- Keep `SERVER_PORT=8080` and all Atlas/Aiven endpoint, user, password, protocol, database, mechanism, and truststore values in `.env`, not hardcoded launcher exports.
+- Keep `SERVER_PORT=8080` and all Atlas/Aiven endpoint, user, password, protocol, database, mechanism, and encoded CA values in `.env`, not hardcoded launcher exports; `KAFKA_SSL_TRUSTSTORE_LOCATION` is launcher-generated and must not be persisted.
 - Require Redis TLS and Kafka `SASL_SSL`; do not disable certificate or hostname verification.
-- Keep the downloaded Kafka CA under ignored `.aiven/` (or another ignored local path) and never commit it.
+- Keep the Kafka project CA encoded only in ignored `.env` as `KAFKA_CA_CERT_BASE64`; `run.sh` must materialize it into a mode-`600` temporary PEM, validate it, unset the encoded value before Maven, and remove the PEM on exit.
 - Reject `localhost`, loopback, or container-only Redis/Kafka endpoints in the launcher.
 - Do not restore the removed Compose definitions or Spring Boot Compose runtime integration without explicit user authorization.
 - Dynamic terminal/execution containers still use the local Docker daemon and are independent of managed data services.
@@ -43,7 +43,8 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 
 - Never display, log, copy, commit, or document `.env` values.
 - Keep `.env` ignored and untracked; verify with `git check-ignore -q .env`. Track only placeholder values in `.env.example`.
-- Keep `.aiven/` in both `.gitignore` and `.dockerignore`; never commit or copy downloaded CA/client certificates, runtime override files, or provider credential bundles into a Docker build context.
+- Keep `.env` to blank lines, comments, and valid shell assignment lines only. Reject and remove invisible or standalone Unicode characters before startup, and validate the file by sourcing it in Bash without printing values.
+- Keep `.env` in both `.gitignore` and `.dockerignore`; never commit or copy credentials, encoded CA material, generated temporary certificates, or provider bundles into a Docker build context.
 - Keep `.gitignore` UTF-8 so Git applies its rules.
 - Treat any credential previously committed in `.env` as exposed and rotate it. Do not rewrite shared Git history without explicit coordination.
 - Never hardcode JWT secrets, encryption keys, SMTP credentials, Mongo URIs, LLM keys, OTPs, or passwords.
@@ -268,7 +269,7 @@ These rules govern every future task in `mutex-backend-service`. They protect ru
 - Keep known debt visible until verified fixed.
 - Update frontend anchors too when its consumer or behavior changes.
 - Keep product browser identity in the frontend repository. Do not add a backend favicon route, repurpose tenant-logo storage, or change backend runtime/security configuration to address a browser favicon cache issue.
-- A frontend-only static asset cleanup does not authorize backend changes. Verify frontend references/build and backend health, and never copy backend `.env`/`.aiven` credentials or certificates into the frontend repository.
+- A frontend-only static asset cleanup does not authorize backend changes. Verify frontend references/build and backend health, and never copy backend `.env` credentials or encoded/generated certificates into the frontend repository.
 
 ## 24. Absolute prohibitions
 

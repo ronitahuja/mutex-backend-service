@@ -18,11 +18,11 @@ Delivered:
 - Java 21 / Spring Boot 3.3.5 Maven application in `main/`.
 - Reactive MongoDB, Redis, WebFlux, security, validation, mail, Kafka, Docker, and OpenAPI dependencies.
 - Local laptop-hosted Spring Boot process on port 8080.
-- Root `run.sh` that exports trusted shell-compatible `.env`, validates external service/TLS requirements without printing values, rejects local Redis/Kafka endpoints, and execs Maven.
+- Root `run.sh` that exports trusted shell-compatible `.env`, validates external service/TLS requirements without printing values, rejects local Redis/Kafka endpoints, materializes the encoded Kafka CA temporarily, runs Maven, and cleans the temporary file.
 - UTF-8 `.gitignore` that actually ignores local `.env`, plus a tracked placeholder-only `.env.example` configuration contract.
-- `.aiven/` excluded from both Git and Docker build contexts so runtime credentials and Kafka CA material remain local-only.
+- `.env` excluded from both Git and Docker build contexts so runtime credentials and encoded Kafka CA material remain local-only.
 - Aiven Redis/Valkey TLS and Aiven Kafka SASL/TLS property mapping.
-- Untracked `.aiven/` certificate directory contract for the Kafka project CA.
+- Single ignored `.env` contract for all Atlas/Aiven values and `KAFKA_CA_CERT_BASE64`; the former `.aiven/` override/certificate directory is removed.
 - Local Redis/Kafka/ZooKeeper Compose files and Spring Compose runtime integration removed.
 
 Remaining:

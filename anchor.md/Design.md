@@ -334,7 +334,7 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 - Before publishing business events, define versioned schemas, keys/partitioning, consumer groups, retries, idempotency, dead-letter handling, retention, and observability.
 - Do not run both an inline side effect and an event consumer side effect without an idempotency strategy.
 - Managed Kafka uses `SASL_SSL`; `SCRAM-SHA-256` is the default mechanism unless the Aiven service is deliberately configured otherwise.
-- Trust the downloaded Aiven project CA through a PEM truststore. Never disable hostname/certificate verification or commit the CA/credential bundle.
+- Trust the Aiven project CA through the launcher-generated temporary PEM truststore decoded from ignored `KAFKA_CA_CERT_BASE64`. Never disable hostname/certificate verification or commit either encoded or decoded CA/credential material.
 - Topic declarations specify application partition needs but defer replication factor to Aiven's broker/service policy.
 
 ## 23. Error handling and logging
@@ -362,9 +362,9 @@ storage/recordings/{projectId}/{safeEmail}/{chunk}.webm
 - `.env.example` is the tracked placeholder-only contract. Never place a working provider URI, password, token, access key, or encryption key in it.
 - `application.properties` maps environment variable names. Managed Redis/Kafka endpoints and credentials have no localhost or plaintext fallback.
 - Secret configuration has no usable production fallback.
-- `run.sh` exports `.env` and optional `.aiven/runtime.env` assignments with `set -a`, validates only required names/safe protocol expectations, resolves the Kafka CA path, and never prints secret values.
-- `.env` owns the base local configuration. Ignored `.aiven/runtime.env` may hold managed-service overrides and is loaded afterward so existing unrelated secrets need not be rewritten.
-- `.aiven/` is excluded by both Git and Docker and is the intended local home for Aiven overrides and downloaded CA material. Runtime secrets, certificate files, and provider passwords must never be committed or copied into a Docker build context/image layer.
+- `run.sh` exports assignments from the single ignored `.env` with `set -a`, validates only required names and safe protocol expectations, and never prints secret values.
+- `.env` owns all local runtime configuration, including Aiven endpoints, users, passwords, TLS/SASL settings, and the Kafka project CA encoded as `KAFKA_CA_CERT_BASE64`; there is no secondary override directory.
+- The launcher materializes that encoded CA into a mode-`600` temporary PEM, exports only the temporary path to Spring/Kafka, unsets the encoded environment value before Maven starts, and removes the PEM through an exit trap. `.env` remains excluded by both Git and Docker so neither credentials nor CA material enter commits, build contexts, or image layers.
 - Spring Boot Compose integration and repository Redis/Kafka/ZooKeeper Compose definitions are intentionally absent.
 - Backend port remains `8080` unless both repositories and deployment configs are intentionally migrated.
 - Local/container-only Redis or Kafka endpoints must be rejected by the launcher.

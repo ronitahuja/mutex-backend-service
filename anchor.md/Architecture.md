@@ -56,13 +56,13 @@ localhost:8080 — local Spring Boot JVM
                                          execution containers
 ```
 
-- `run.sh` uses `set -a`, sources the trusted shell-compatible service-root `.env`, then optionally sources ignored `.aiven/runtime.env`, and restores `set +a`; later Aiven overrides are exported to Maven/Spring without modifying or printing the base file.
-- `.env` supplies all managed-service endpoints and credentials. `run.sh` validates required variable names without printing values, rejects local Redis/Kafka endpoints, requires Redis TLS and Kafka `SASL_SSL`, and validates a readable Kafka CA certificate.
-- Relative `KAFKA_SSL_TRUSTSTORE_LOCATION` values are resolved from the service root before Maven starts. The intended untracked files are `.aiven/runtime.env` and `.aiven/kafka-ca.pem`; `.aiven/` is excluded by both `.gitignore` and `.dockerignore` so credentials/certificates cannot enter commits or Docker build contexts.
+- `run.sh` uses `set -a` to source and export only the trusted shell-compatible service-root `.env`, then restores `set +a`; no secondary override file or `.aiven/` directory participates in startup.
+- `.env` supplies every managed-service endpoint, credential, protocol setting, and the Aiven Kafka project CA as single-line `KAFKA_CA_CERT_BASE64`. `run.sh` validates required variable names without printing values, rejects local Redis/Kafka endpoints, and requires Redis TLS plus Kafka `SASL_SSL`.
+- At startup, `run.sh` creates a mode-`600` temporary file under `${TMPDIR:-/tmp}`, decodes `KAFKA_CA_CERT_BASE64` using the platform's GNU/BSD base64 form, verifies the decoded content is PEM, exports its absolute path as `KAFKA_SSL_TRUSTSTORE_LOCATION`, unsets the encoded value before Maven starts, and deletes the temporary certificate when the launcher exits.
 - MongoDB remains external Atlas. Redis/Valkey uses host, port, username, password, database, and TLS settings. Kafka uses bootstrap servers, username/password SASL, mechanism, security protocol, and PEM truststore settings.
-- The supplied Aiven Kafka endpoint presents an Aiven project CA rather than a CA trusted by the laptop JVM. The Aiven `ca.pem` is therefore required; disabling TLS verification is not an accepted workaround.
+- The supplied Aiven Kafka endpoint presents an Aiven project CA rather than a CA trusted by the laptop JVM. Its exact PEM content is retained as base64 in ignored `.env` and materialized only for the process lifetime; disabling TLS verification is not an accepted workaround.
 - `docker-compose.yml`, `main/compose.yaml`, and the Spring Boot Compose runtime dependency were removed. `run.sh` does not inspect, start, stop, or create Redis, Kafka, or ZooKeeper containers.
-- It changes into `main/` and uses `exec ./mvnw spring-boot:run`, so terminal signals reach Spring Boot.
+- It changes into `main/` and runs `./mvnw spring-boot:run` as its foreground child; retaining the launcher shell is required so its exit trap can remove the temporary Kafka CA file.
 - Ctrl+C stops only the local JVM. Managed Aiven/Atlas services continue independently.
 - Dynamic project execution still uses the local Docker daemon through Docker Java; removing dependency containers does not remove the IDE terminal/execution-container requirement.
 - Port `8080` conflicts are operational state. Identify and stop the stale listener; do not silently move the backend or edit application contracts to evade the conflict.
@@ -446,7 +446,7 @@ Do not mask these discrepancies in documentation. Any repair must update both re
 - Compile: `cd main && ./mvnw -q -DskipTests compile`.
 - Tests: `cd main && ./mvnw test`.
 - Existing tests include application context, terminal WebSocket handler, and Docker terminal service tests.
-- Shell syntax, Maven compile, Git/Docker ignore checks for secret/certificate paths, placeholder-only `.env.example`, and launcher validation pass. Aiven Redis/Valkey completed verified TLS, authentication, and `PONG`; Aiven Kafka completed CA verification and SASL login; topic initialization succeeded after respecting the two-partition plan limit.
+- Shell syntax, Maven compile, Git/Docker exclusion of `.env`, placeholder-only `.env.example`, tracked secret/encoded-CA scans, temporary-certificate cleanup, and launcher validation pass. Aiven Redis/Valkey completed verified TLS, authentication, and `PONG`; Aiven Kafka completed CA verification and SASL login; topic initialization succeeded after respecting the two-partition plan limit.
 - `./run.sh` started the local JVM on port `8080`, `/health` returned `200 UP`, and health remained `UP` after the old local Redis/Kafka/ZooKeeper containers were stopped.
 - An already-running Mutex JVM owned port 8080 and returned `200 UP` from `/health`; it was not stopped or duplicated merely to retest the launcher.
 - Full tests are not currently a reliable green gate on the audited Oracle JDK 21 machine: Mockito inline/Byte Buddy self-attachment fails, and the context test can fail when `MONGODB_URI` is missing or invalid.
@@ -494,7 +494,7 @@ Do not mask these discrepancies in documentation. Any repair must update both re
 | Terminal/preview | `terminal`, `DockerTerminalService` | Docker config, WS/SSE security, frontend terminal |
 | AI | `ai`, recruiter LLM settings | encryption, provider configs, frontend copilot |
 | Recording | `recruiter`, storage | security exceptions, frontend recorder |
-| Infrastructure | `run.sh`, `.env.example`, ignored `.aiven/`, properties | all anchor startup references and managed-service policy |
+| Infrastructure | `run.sh`, `.env.example`, ignored `.env`, properties | all anchor startup references and managed-service policy |
 
 ## 20. Documentation maintenance rule
 

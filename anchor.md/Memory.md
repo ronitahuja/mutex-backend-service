@@ -22,7 +22,7 @@ This is the first file to read when beginning work in `mutex-backend-service`. I
 - Backend runs locally on the laptop.
 - MongoDB is external and requires `MONGODB_URI`.
 - Redis/Valkey must be an external Aiven TLS endpoint with injected username/password; database defaults to `0`.
-- Kafka must be an external Aiven SASL/TLS endpoint with injected username/password and the downloaded Aiven project CA.
+- Kafka must be an external Aiven SASL/TLS endpoint with injected username/password and the Aiven project CA encoded in ignored `.env`.
 - The local JVM needs Docker socket access because terminal/test execution creates dynamic containers.
 - No local Redis, Kafka, or ZooKeeper container is part of `./run.sh` or Spring startup.
 - If port 8080 is occupied, inspect the listener and stop only the identified stale Mutex backend process. Do not edit the server port as a workaround.
@@ -35,13 +35,13 @@ The user explicitly changed the runtime contract: one command starts the backend
 
 - resolves its own directory, so it is safe from other working directories;
 - uses `set -a` to source and export the trusted shell-compatible root `.env`;
-- optionally sources ignored `.aiven/runtime.env` afterward so Aiven values override base settings without exposing or rewriting other local secrets;
+- sources and exports only the ignored `.env`, which is the single source for all local Atlas/Aiven runtime values;
 - validates required configuration names without displaying values;
 - rejects localhost/container Redis and Kafka endpoints;
-- requires Redis TLS, Kafka `SASL_SSL`, and a readable Aiven Kafka CA PEM;
-- resolves a relative Kafka truststore path from the repository root;
+- requires Redis TLS, Kafka `SASL_SSL`, and base64-encoded Aiven Kafka CA content;
+- decodes the CA into a mode-`600` temporary PEM, exports its absolute path, unsets the encoded value before Maven, and cleans the file on launcher exit;
 - performs no Docker Compose or dependency-container action;
-- uses `exec` to run `./mvnw spring-boot:run` from `main/`.
+- runs `./mvnw spring-boot:run` from `main/` as a foreground child so the launcher exit trap can clean the temporary CA.
 
 Do not restore repository Redis/Kafka/ZooKeeper Compose files or Spring Boot Compose integration unless the user explicitly reverses the managed-service decision. Dynamic IDE execution containers remain separate and still use Docker Java.
 
@@ -100,13 +100,14 @@ Do not restore repository Redis/Kafka/ZooKeeper Compose files or Spring Boot Com
 
 - The local development model now runs only the Spring Boot JVM locally and uses MongoDB Atlas, Aiven Redis/Valkey, and Aiven Kafka.
 - Repository Compose definitions for Redis/Kafka/ZooKeeper and the Spring Boot Compose runtime dependency were removed.
-- `run.sh` is the canonical launcher: export trusted `.env`, validate external TLS/SASL configuration without printing values, then `exec` Maven.
+- `run.sh` is the canonical launcher: export trusted `.env`, validate external TLS/SASL configuration without printing values, materialize the Kafka CA temporarily, then run Maven and clean the temporary file.
 - Kafka topic declarations no longer force the local-only replication factor `1`; Aiven controls replication.
 - The active Aiven plan allows at most two partitions per user topic. The four formerly three-partition declarations were reduced to two; `otp.email` remains one partition.
-- The supplied Kafka endpoint presented an Aiven project CA, which the default laptop trust store rejected. The user-supplied CA is now stored at ignored `.aiven/kafka-ca.pem`; TLS verification must never be disabled.
-- Aiven Redis/Valkey details are installed in ignored `.aiven/runtime.env`; verified TLS plus authenticated `PING` returned `PONG` without displaying the password.
-- The supplied Kafka CA is installed at the configured ignored path and verified against the endpoint. Kafka TLS and SASL login succeed.
-- Root `.gitignore` and `.dockerignore` both exclude `.aiven/`; tracked-file scans contain no Aiven password or credential-bearing Redis URI.
+- The supplied Kafka endpoint presented an Aiven project CA, which the default laptop trust store rejected. The CA is now stored as `KAFKA_CA_CERT_BASE64` in ignored `.env`; TLS verification must never be disabled.
+- Aiven Redis/Valkey and Kafka details are consolidated in ignored `.env`; the former `.aiven/runtime.env` and `.aiven/kafka-ca.pem` files and directory were removed after exact value/certificate comparison.
+- The launcher-generated temporary Kafka CA is verified as PEM and passed to Kafka as a PEM truststore. Kafka TLS/SASL login and Redis TLS authentication were previously verified.
+- Root `.gitignore` and `.dockerignore` exclude `.env`; tracked-file scans must contain no Aiven password, credential-bearing Redis URI, or encoded CA value.
+- A stray standalone Unicode combining mark (`U+0309`) was found on local `.env` line 20 and made Bash report `command not found`. It was removed without changing any assignment, and both `bash -n .env` and a non-printing Bash source/required-key validation now pass. Preserve the valid-assignment-only rule when editing `.env`.
 - The repository's `.gitignore` was malformed UTF-16, so Git ignored its apparent `.env` rule and the secret file was tracked. It has been converted to UTF-8, `.env` is removed from the current index but preserved locally, and a placeholder-only `.env.example` now documents the supported keys.
 - Historical `.env` revisions remain in Git history. All Mongo, JWT, AWS, OpenAI, mail, encryption, and other credentials that were ever real in that file must be rotated; history rewriting is intentionally not performed as part of a normal launcher change.
 - A previous port-8080 conflict was treated correctly as a stale-process issue; configuration was not changed to hide it.
@@ -160,7 +161,8 @@ Do not restore repository Redis/Kafka/ZooKeeper Compose files or Spring Boot Com
 
 - `cd main && ./mvnw -q -DskipTests compile` passed in the 2026-07 audit.
 - Previous local-container verification is obsolete after the Aiven migration.
-- `bash -n run.sh`, placeholder `.env.example` syntax, Git/Docker exclusion of `.env`/`.aiven`, tracked credential scans, `git diff --check`, Maven compile, and launcher rejection of incomplete/local configuration pass.
+- `bash -n run.sh`, placeholder `.env.example` syntax, Git/Docker exclusion of `.env`, tracked credential scans, `git diff --check`, Maven compile, and launcher rejection of incomplete/local configuration pass.
+- The single-`.env` launcher decoded `KAFKA_CA_CERT_BASE64` into a mode-`600` temporary PEM, completed Aiven Kafka SASL/TLS login, started Tomcat on `8080`, and returned `UP` from `/health`. The pre-migration JVM was stopped before the final run; stopping the verified launcher removed its exact temporary CA file and left application ports free.
 - Aiven Redis/Valkey TLS, authentication, and `PING` are verified.
 - Aiven Kafka CA verification and SCRAM-SHA-256 SASL login are verified. Initial topic creation exposed the plan's two-partition maximum; declarations were corrected and the subsequent startup succeeded.
 - `./run.sh` started the JVM on port `8080`; `/health` returned `200 UP` before and after stopping the legacy local Redis, Kafka, and ZooKeeper containers. The process was intentionally left running for the user.
@@ -247,7 +249,7 @@ Highest-priority production work is to close these boundaries before adding more
 - Admin: `admin/**`, logo/project storage, frontend admin API/routes.
 - Terminal/preview: `terminal/**`, Docker configuration, frontend terminal/preview clients.
 - AI: `ai/**`, encrypted recruiter settings, frontend copilot.
-- Runtime: root `run.sh`, `.env.example`, ignored `.env` and `.aiven/`, `application.properties`, `KafkaConfig`, and Aiven connection material.
+- Runtime: root `run.sh`, `.env.example`, ignored `.env`, `application.properties`, `KafkaConfig`, and the launcher's temporary Kafka CA materialization.
 - Product logo/title/favicon/manifest: sibling frontend `index.html`, `public/`, `scripts/generate-favicon.mjs`, and frontend anchors. Backend `/api/public/logos/**` remains tenant-logo-only.
 
 ## 14. Safe completion checklist for future backend jobs

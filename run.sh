@@ -4,7 +4,15 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="${SCRIPT_DIR}/main"
 ENV_FILE="${SCRIPT_DIR}/.env"
-AIVEN_ENV_FILE="${SCRIPT_DIR}/.aiven/runtime.env"
+KAFKA_CA_FILE=""
+
+cleanup() {
+  if [[ -n "${KAFKA_CA_FILE}" && -f "${KAFKA_CA_FILE}" ]]; then
+    rm -f -- "${KAFKA_CA_FILE}"
+  fi
+}
+
+trap cleanup EXIT
 
 if [[ ! -f "${ENV_FILE}" ]]; then
   echo "Missing ${ENV_FILE}. Copy .env.example to .env and configure the external services." >&2
@@ -14,9 +22,6 @@ fi
 set -a
 # .env is a trusted local shell-compatible file and is ignored by Git.
 source "${ENV_FILE}"
-if [[ -f "${AIVEN_ENV_FILE}" ]]; then
-  source "${AIVEN_ENV_FILE}"
-fi
 set +a
 
 require_env() {
@@ -36,7 +41,7 @@ for variable_name in \
   KAFKA_BOOTSTRAP_SERVERS \
   KAFKA_USERNAME \
   KAFKA_PASSWORD \
-  KAFKA_SSL_TRUSTSTORE_LOCATION; do
+  KAFKA_CA_CERT_BASE64; do
   require_env "${variable_name}"
 done
 
@@ -64,18 +69,28 @@ if [[ "${KAFKA_SECURITY_PROTOCOL:-SASL_SSL}" != "SASL_SSL" ]]; then
   exit 1
 fi
 
-if [[ "${KAFKA_SSL_TRUSTSTORE_LOCATION}" != /* ]]; then
-  KAFKA_SSL_TRUSTSTORE_LOCATION="${SCRIPT_DIR}/${KAFKA_SSL_TRUSTSTORE_LOCATION}"
-  export KAFKA_SSL_TRUSTSTORE_LOCATION
-fi
+KAFKA_CA_FILE="$(mktemp "${TMPDIR:-/tmp}/mutex-kafka-ca.XXXXXX")"
+chmod 600 "${KAFKA_CA_FILE}"
 
-if [[ ! -r "${KAFKA_SSL_TRUSTSTORE_LOCATION}" ]]; then
-  echo "KAFKA_SSL_TRUSTSTORE_LOCATION must reference the readable Aiven CA certificate." >&2
+if printf '%s' "${KAFKA_CA_CERT_BASE64}" | base64 --decode >"${KAFKA_CA_FILE}" 2>/dev/null; then
+  :
+elif printf '%s' "${KAFKA_CA_CERT_BASE64}" | base64 -D >"${KAFKA_CA_FILE}" 2>/dev/null; then
+  :
+else
+  echo "KAFKA_CA_CERT_BASE64 must contain a valid base64-encoded Aiven CA certificate." >&2
   exit 1
 fi
+
+if ! grep -q -- '-----BEGIN CERTIFICATE-----' "${KAFKA_CA_FILE}"; then
+  echo "KAFKA_CA_CERT_BASE64 did not decode to a PEM certificate." >&2
+  exit 1
+fi
+
+export KAFKA_SSL_TRUSTSTORE_LOCATION="${KAFKA_CA_FILE}"
+unset KAFKA_CA_CERT_BASE64
 
 echo "External MongoDB, Aiven Redis/Valkey, and Aiven Kafka configuration is ready."
 echo "Starting the Mutex backend locally on port ${SERVER_PORT:-8080}..."
 
 cd "${BACKEND_DIR}"
-exec ./mvnw spring-boot:run
+./mvnw spring-boot:run
