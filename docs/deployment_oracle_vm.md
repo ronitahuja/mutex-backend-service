@@ -16,8 +16,8 @@ Docker daemon. Do not colocate unrelated workloads on the same daemon.
   through the Oracle NSG/security list.
 - Terminate TLS in Caddy, Nginx, or an Oracle load balancer and proxy the API
   and WebSocket upgrades to `127.0.0.1:8080`.
-- Use a dedicated API host such as `api.example.com`; build the frontend with
-  `VITE_API_BASE_URL=https://api.example.com`.
+- Use a dedicated API host such as `api.example.com`; build the standard
+  frontend layout with `VITE_ROOT_DOMAIN=example.com`.
 
 ## 2. Secret File
 
@@ -33,11 +33,11 @@ Populate it from `.env.example` without committing or printing values. For the
 standard host layout, set the single public root domain:
 
 ```text
-ROOT_DOMAIN=mutex-ai.in
+ROOT_DOMAIN=cort-ai.in
 ```
 
-This derives `https://api.mutex-ai.in`, tenant hosts beneath
-`*.mutex-ai.in`, invitation URLs, and the matching credentialed CORS origins.
+This derives `https://api.cort-ai.in`, tenant hosts beneath
+`*.cort-ai.in`, invitation URLs, and the matching credentialed CORS origins.
 Use `TENANT_ROOT_DOMAINS`, `TENANT_FRONTEND_BASE_URL_TEMPLATE`,
 `CORS_ALLOWED_ORIGIN_PATTERNS`, or `PUBLIC_API_BASE_URL` only when the
 deployment deliberately differs from that layout. Do not use a global `*`
@@ -121,8 +121,8 @@ Before deploying:
 - run `cd main && ./mvnw test`;
 - build the container from the clean allowlisted context;
 - verify `java`, `node`, `npx`, `python`, and `python3` inside the built image;
-- confirm `CORS_ALLOWED_ORIGIN_PATTERNS` and frontend
-  `VITE_API_BASE_URL` match the public hosts;
+- confirm backend `ROOT_DOMAIN` and frontend `VITE_ROOT_DOMAIN` match the
+  public host layout;
 - verify `.env` is ignored and not in image history;
 - test every role, candidate invitation/OTP, WebSockets, archive upload,
   indexing, final Save, candidate container creation, preview, recording, and

@@ -37,7 +37,8 @@ for variable_name in \
   CLOUDFLARE_R2_ACCOUNT_ID \
   CLOUDFLARE_R2_ACCESS_KEY_ID \
   CLOUDFLARE_R2_SECRET_ACCESS_KEY \
-  CLOUDFLARE_R2_BUCKET; do
+  CLOUDFLARE_R2_BUCKET \
+  ROOT_DOMAIN; do
   require_env "${variable_name}"
 done
 

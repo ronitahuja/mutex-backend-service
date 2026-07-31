@@ -108,7 +108,7 @@ Docker Java.
   fields.
 - Each tenant settings row now owns one unique DNS-label `subdomain`.
   The apex domain serves only public marketing, while
-  `<subdomain>.mutex.com` serves tenant login, onboarding, invitations, and
+  `<subdomain>.<root-domain>` serves tenant login, onboarding, invitations, and
   workspaces. The backend resolves the trusted Origin/Host and requires it to
   match JWT and persisted tenant scope on HTTP, terminal, and screen
   transports; browser payloads do not choose tenant IDs.

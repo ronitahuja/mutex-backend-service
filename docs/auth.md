@@ -20,7 +20,7 @@ Mutex supports:
 - `JwtService`: token issue/parse.
 - `JwtAuthFilter`: converts Bearer JWT claims into the WebFlux security context.
 - `TenantRequestResolver`: maps a trusted browser `Origin` (or same-origin
-  request `Host`) such as `a.mutex.com` to the unique tenant settings row.
+  request `Host`) such as `a.example.com` to the unique tenant settings row.
 - `OtpService`: purpose-scoped Redis OTP storage and email delivery.
 - `SecurityConfig`: route-to-role mapping.
 - `AdminAuthController` and admin services: separate platform-admin flow.

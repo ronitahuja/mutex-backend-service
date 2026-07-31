@@ -45,12 +45,12 @@ setup.
   writes. General reads and every candidate route omit those keys; the
   dedicated recruiter edit endpoint may decrypt one option only after exact
   project ownership verification.
-- Deployment domain: `ROOT_DOMAIN` is the normal single source for the public
-  host layout. With `ROOT_DOMAIN=mutex-ai.in`, the backend derives tenant
-  roots `mutex-ai.in,localhost`, invitation URLs beneath
-  `https://{subdomain}.mutex-ai.in`, production CORS origins
-  `https://mutex-ai.in` and `https://*.mutex-ai.in`, and public API origin
-  `https://api.mutex-ai.in`. Changing the standard deployment domain therefore
+- Deployment domain: required `ROOT_DOMAIN` is the normal single source for the public
+  host layout. With `ROOT_DOMAIN=cort-ai.in`, the backend derives tenant
+  roots `cort-ai.in,localhost`, invitation URLs beneath
+  `https://{subdomain}.cort-ai.in`, production CORS origins
+  `https://cort-ai.in` and `https://*.cort-ai.in`, and public API origin
+  `https://api.cort-ai.in`. Changing the standard deployment domain therefore
   requires only changing `ROOT_DOMAIN` and restarting the backend.
 - CORS: `CORS_ALLOWED_ORIGIN_PATTERNS` is an optional override for a
   non-standard host layout. It is a comma-separated list of explicit trusted
