@@ -16,6 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class PublicAuthRateLimitServiceTest {
@@ -96,5 +98,34 @@ class PublicAuthRateLimitServiceTest {
                             apiError.getCode());
                 })
                 .verify();
+    }
+
+    @Test
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void doesNotRetryAnAmbiguousRateLimitFailure() {
+        when(redisTemplate.execute(
+                any(DefaultRedisScript.class),
+                anyList(),
+                anyList()))
+                .thenReturn(Flux.error(new IllegalStateException(
+                        "temporary connection failure")));
+
+        StepVerifier.create(service.checkPlatformAdminLogin(
+                        "admin@example.test"))
+                .expectErrorSatisfies(error -> {
+                    ApiException apiError = (ApiException) error;
+                    assertEquals(
+                            HttpStatus.SERVICE_UNAVAILABLE,
+                            apiError.getStatus());
+                    assertEquals(
+                            "AUTH_RATE_LIMIT_UNAVAILABLE",
+                            apiError.getCode());
+                })
+                .verify();
+
+        verify(redisTemplate, times(1)).execute(
+                any(DefaultRedisScript.class),
+                anyList(),
+                anyList());
     }
 }

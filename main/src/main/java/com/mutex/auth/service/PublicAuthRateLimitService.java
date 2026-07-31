@@ -2,6 +2,7 @@ package com.mutex.auth.service;
 
 import com.mutex.common.exception.ApiException;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
@@ -15,6 +16,7 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * Distributed limits for the deliberately public authentication contracts.
@@ -25,6 +27,7 @@ import java.util.Locale;
  */
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class PublicAuthRateLimitService {
     private static final int LOGIN_ATTEMPTS = 8;
     private static final int OTP_SEND_ATTEMPTS = 3;
@@ -35,6 +38,13 @@ public class PublicAuthRateLimitService {
     private static final Duration OTP_WINDOW = Duration.ofMinutes(10);
     private static final Duration ONBOARDING_WINDOW =
             Duration.ofMinutes(15);
+    private static final int MAX_LOG_SUMMARY_LENGTH = 240;
+
+    private static final Pattern URI_USER_INFO = Pattern.compile(
+            "(?i)(\\b(?:redis|rediss)://)[^\\s/@]+@");
+    private static final Pattern SECRET_ASSIGNMENT = Pattern.compile(
+            "(?i)\\b(password|passwd|pwd|secret|token|api[_-]?key)"
+                    + "\\s*[:=]\\s*[^\\s,;]+");
 
     private static final DefaultRedisScript<Long> LIMIT_SCRIPT =
             new DefaultRedisScript<>("""
@@ -108,14 +118,17 @@ public class PublicAuthRateLimitService {
                 + safeAction(action)
                 + ":"
                 + sha256(required(subject));
-        return redisTemplate.execute(
+        Mono<Long> limitResult = redisTemplate.execute(
                         LIMIT_SCRIPT,
                         List.of(key),
                         List.of(
                                 Long.toString(window.toSeconds()),
                                 Integer.toString(maximumAttempts)))
                 .next()
-                .switchIfEmpty(Mono.error(unavailable()))
+                .switchIfEmpty(Mono.error(new IllegalStateException(
+                        "The authentication rate-limit script returned no result")));
+
+        return limitResult
                 .flatMap(result -> result == 1L
                         ? Mono.<Void>empty()
                         : Mono.error(new ApiException(
@@ -125,15 +138,56 @@ public class PublicAuthRateLimitService {
                                 "AUTH_RATE_LIMITED")))
                 .onErrorMap(
                         error -> !(error instanceof ApiException),
-                        error -> unavailable());
+                        error -> {
+                            log.warn(
+                                    "Authentication rate-limit store failed: action={}, reason={}",
+                                    action,
+                                    failureSummary(error));
+                            return unavailable(error);
+                        });
     }
 
-    private static ApiException unavailable() {
+    private static ApiException unavailable(Throwable cause) {
         return new ApiException(
                 "Authentication is temporarily unavailable. "
                         + "Please try again.",
                 HttpStatus.SERVICE_UNAVAILABLE,
-                "AUTH_RATE_LIMIT_UNAVAILABLE");
+                "AUTH_RATE_LIMIT_UNAVAILABLE",
+                cause);
+    }
+
+    private static String failureSummary(Throwable error) {
+        Throwable cause = rootCause(error);
+        String message = cause.getMessage();
+        if (message == null || message.isBlank()) {
+            return cause.getClass().getSimpleName();
+        }
+
+        String summary = URI_USER_INFO.matcher(message)
+                .replaceAll("$1[redacted]@");
+        summary = SECRET_ASSIGNMENT.matcher(summary)
+                .replaceAll("$1=[redacted]");
+        summary = summary
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .replace('\t', ' ')
+                .trim();
+        if (summary.length() > MAX_LOG_SUMMARY_LENGTH) {
+            summary = summary.substring(0, MAX_LOG_SUMMARY_LENGTH) + "...";
+        }
+        return cause.getClass().getSimpleName() + ": " + summary;
+    }
+
+    private static Throwable rootCause(Throwable error) {
+        Throwable current = error;
+        int depth = 0;
+        while (current.getCause() != null
+                && current.getCause() != current
+                && depth < 8) {
+            current = current.getCause();
+            depth++;
+        }
+        return current;
     }
 
     private static String normalizeEmail(String email) {
