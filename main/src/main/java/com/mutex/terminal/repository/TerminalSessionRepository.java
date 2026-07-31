@@ -9,8 +9,22 @@ import reactor.core.publisher.Mono;
 
 @Repository
 public interface TerminalSessionRepository extends ReactiveMongoRepository<TerminalSession, String> {
-    @Query(value = "{ 'sessionId': ?0, 'status': ?1, 'active': 1 }", sort = "{ 'createdAt': -1 }")
-    Mono<TerminalSession> findFirstBySessionIdAndStatusOrderByCreatedAtDesc(String projectId, String status);
+    @Query(
+            value = "{ 'projectSessionId': ?0, 'status': ?1, 'active': 1 }",
+            sort = "{ 'createdAt': -1 }")
+    Mono<TerminalSession>
+    findFirstByProjectSessionIdAndStatusOrderByCreatedAtDesc(
+            String projectSessionId,
+            String status);
+
+    @Query(
+            value = "{ 'tenantId': ?0, 'projectSessionId': ?1, 'status': ?2, 'active': 1 }",
+            sort = "{ 'createdAt': -1 }")
+    Mono<TerminalSession>
+    findFirstByTenantIdAndProjectSessionIdAndStatusOrderByCreatedAtDesc(
+            String tenantId,
+            String projectSessionId,
+            String status);
 
     @Query("{ 'containerId': ?0, 'active': 1 }")
     Mono<TerminalSession> findByContainerId(String containerId);
@@ -18,14 +32,19 @@ public interface TerminalSessionRepository extends ReactiveMongoRepository<Termi
     @Query("{ 'status': ?0, 'active': 1 }")
     Flux<TerminalSession> findByStatus(String status);
 
-    @Query("{ 'userId': ?0, 'active': 1 }")
-    Flux<TerminalSession> findByUserId(String userId);
+    @Query("{ 'candidateEmail': ?0, 'active': 1 }")
+    Flux<TerminalSession> findByCandidateEmail(String candidateEmail);
 
-    @Query("{ 'sessionId': ?0, 'status': ?1, 'active': 1 }")
-    Flux<TerminalSession> findBySessionIdAndStatus(String projectId, String status);
+    @Query("{ 'projectSessionId': ?0, 'status': ?1, 'active': 1 }")
+    Flux<TerminalSession> findByProjectSessionIdAndStatus(
+            String projectSessionId,
+            String status);
 
     @Query("{ '_id': ?0, 'active': 1 }")
     Mono<TerminalSession> findById(String id);
+
+    @Query("{ '_id': ?0, 'tenantId': ?1, 'active': 1 }")
+    Mono<TerminalSession> findByIdAndTenantId(String id, String tenantId);
 
     @Query("{ 'active': 1 }")
     Flux<TerminalSession> findAll();

@@ -33,7 +33,7 @@ build/
 .vscode/
 
 # Application specific
-storage/
+/storage/
 temp/
 tmp/
 .env

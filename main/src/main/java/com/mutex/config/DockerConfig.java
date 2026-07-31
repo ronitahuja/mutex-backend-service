@@ -6,6 +6,7 @@ import com.github.dockerjava.core.DockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
 import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 import com.github.dockerjava.transport.DockerHttpClient;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -15,12 +16,10 @@ import java.time.Duration;
 public class DockerConfig {
 
     @Bean
-    public DockerClient dockerClient() {
-        String osName = System.getProperty("os.name").toLowerCase();
-
-        String dockerHost = osName.contains("win") ? "npipe:////./pipe/docker_engine" : "unix:///var/run/docker.sock";
-
-        DockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder().withDockerHost(dockerHost)
+    public DockerClient dockerClient(
+            @Value("${docker.host:unix:///var/run/docker.sock}") String dockerHost) {
+        DockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder()
+                .withDockerHost(dockerHost)
                 .build();
 
         DockerHttpClient httpClient = new ApacheDockerHttpClient.Builder()

@@ -1,5 +1,7 @@
 # Java-Level Module Deep Dive: `main` and `common`
 
+Last reviewed: 2026-07-31
+
 This document provides the exact line-by-line, code-block style explanation of the foundational infrastructure of the Mutex backend. This includes the application entrypoint (`MainApplication.java`) and the ubiquitous `common` package (which houses global utilities like AES encryption and REST exception handling).
 
 ---
@@ -27,7 +29,7 @@ public class MainApplication {
 ```
 *   `@SpringBootApplication(scanBasePackages = "com.mutex")`: By default, Spring only scans the package it is located in (`com.mutex.main`). Because the application is highly modularized, this annotation is explicitly overridden to scan the root `com.mutex` package, forcing Spring to discover all Controllers and Services across the 11 different modules.
 *   `@EnableReactiveMongoRepositories(basePackages = "com.mutex")`: Required to activate Spring Data MongoDB's reactive (non-blocking) driver instead of the standard synchronous driver.
-*   `@EnableScheduling`: Activates the background cron job engine (used by `DockerTerminalService.java` to clean up idle containers every 5 minutes).
+*   `@EnableScheduling`: Activates fixed-deadline maintenance. `ProjectSessionService` atomically marks elapsed active attempts `EXPIRED` every 30 seconds when the browser did not complete timeout; `DockerTerminalService` scans elapsed runtime rows once per minute. Cleanup is deadline based, never an idle-container timeout.
 
 ---
 
@@ -139,35 +141,30 @@ public class EmailUtil {
 *   `JavaMailSender`: The underlying Spring Boot SMTP client.
 *   Pulls the `fromEmail` address dynamically from `application.yml`.
 
-```java
-    public void sendEmail(String to, String subject, String body) {
-        log.info("===========================================");
-        log.info("SENDING EMAIL TO: {}", to);
-        log.info("SUBJECT: {}", subject);
-        log.debug("BODY:\n{}", body);
-        log.info("===========================================");
-```
 *   `sendEmail()`: A fully generic method. Any service in the application can use this to send emails without worrying about the underlying configuration.
-*   The extensive logging guarantees that developers can still view the email contents (like OTPs or Interview Links) in their local terminal even if SMTP isn't configured.
+*   Message bodies are never logged because they may contain OTPs, invitation links, or other secrets.
 
 ```java
-        try {
-            SimpleMailMessage message = new SimpleMailMessage();
-            message.setFrom(fromEmail);
-            message.setTo(to);
-            message.setSubject(subject);
-            message.setText(body);
-            
-            mailSender.send(message);
-            log.info("Email successfully sent to {}", to);
-        } catch (Exception e) {
-            log.error("Failed to send email to {}: {}", to, e.getMessage());
-            log.warn("Could not send real email. Please use the development logs above to continue testing.");
-        }
-    }
+    SimpleMailMessage message = new SimpleMailMessage();
+    message.setFrom(fromEmail);
+    message.setTo(to);
+    message.setSubject(subject);
+    message.setText(body);
+    mailSender.send(message);
 }
 ```
-*   Wraps the actual `mailSender.send()` call in a `try-catch` block. This prevents the application from crashing if the SMTP server is down or missing credentials during local development.
+*   Delivery failures propagate to the owning use case. Invitation sharing persists `DELIVERY_FAILED` and returns safe dependency feedback instead of reporting a false success.
+
+### Public website contact
+
+`PublicContactController` exposes only exact `POST /api/public/contact`.
+`PublicContactRequest` validates name, email, company, a 2,000-character
+message, and the hidden `website` honeypot. `PublicContactService` silently
+accepts honeypot submissions without mail, hashes the normalized address for
+Redis keys, and atomically permits at most three submissions per address and
+100 total submissions per one-hour window. It sends a fixed-subject plain-text
+mail to `CONTACT_RECIPIENT_EMAIL` (falling back to `MAIL_USERNAME`) on bounded
+elastic. It does not persist contact content or log the body/address.
 
 ---
 
@@ -188,10 +185,10 @@ public class GlobalExceptionHandler {
         log.warn("API Exception: {} - {}", ex.getStatus(), ex.getMessage());
         return Mono.just(ResponseEntity
                 .status(ex.getStatus())
-                .body(ApiResponse.error(ex.getMessage())));
+                .body(ApiResponse.error(ex.getMessage(), ex.getCode())));
     }
 ```
-*   `handleApiException()`: Catches custom `ApiException` objects thrown by business logic (e.g., `throw ApiException.notFound("User missing")`). It dynamically sets the HTTP Status Code based on the exception.
+*   `handleApiException()`: Catches custom `ApiException` objects thrown by business logic (e.g., `throw ApiException.notFound("User missing")`). It dynamically sets the HTTP status and exposes the exception's stable product code so clients can classify recoverable states without parsing the user-facing message.
 
 ```java
     @ExceptionHandler(WebExchangeBindException.class)
@@ -242,6 +239,43 @@ public class GlobalExceptionHandler {
     {
       "success": true,
       "message": "Operation completed",
+      "code": null,
       "data": { ... }
     }
     ```
+    Error responses may set `code` to a stable value such as `CANDIDATE_VERIFICATION_REQUIRED`.
+
+## Candidate lifecycle response semantics
+
+Candidate Submit, Finish, and timeout all use `ApiResponse`, but they are not
+interchangeable:
+
+| Endpoint | Success data | Success message | Ended state |
+|---|---|---|---|
+| `POST /api/candidate/projects/{id}/submit` | `ExecutionResult` | `Tests completed` | No; remains `ACTIVE` |
+| `POST /api/candidate/projects/{id}/finish` | `ProjectResponse` | `Test finished` | `COMPLETED` |
+| `POST /api/candidate/projects/{id}/timeout` | `ProjectResponse` | `Interview ended and submitted automatically` | Terminal `SUBMITTED` projected as Completed |
+
+Clients must branch on endpoint/state, not on the presence of the word
+“submitted” in historical text.
+
+Important candidate codes/statuses include:
+
+| Condition | HTTP/product handling |
+|---|---|
+| Missing exact OTP-verified invitation start | `403`, `CANDIDATE_VERIFICATION_REQUIRED` where applicable |
+| Fixed deadline elapsed | `410`, `CANDIDATE_SESSION_EXPIRED` |
+| Explicitly completed session | `410`, `CANDIDATE_SESSION_COMPLETED` |
+| Non-resumable submitted session | `410`, `CANDIDATE_SESSION_SUBMITTED` |
+| Finish called for another ended state | `409` safe conflict |
+| Timeout called before deadline | `409` safe conflict |
+| Test execution without running terminal | `409` safe conflict |
+
+A future-deadline legacy `SUBMITTED` row is normalized before active workspace
+operations, so it must not repeatedly emit `CANDIDATE_SESSION_SUBMITTED`. The
+compatibility repair is session/service logic, not a global exception-handler
+special case.
+
+The global handler may log safe state/status context, but candidate source,
+test expectations, tokens, recording bytes/keys, environment values, and
+credentials must never be included in lifecycle error messages.

@@ -1,489 +1,223 @@
-# Java-Level Module Deep Dive: `terminal`
+# Terminal, Project Image, and Container Lifecycle
 
-This document provides the exact line-by-line, code-block style explanation of the **Terminal and Workspace** module. This module provides a fully isolated Linux shell workspace for candidates using Docker containers, handles real-time bidirectional TTY streams, intercepts bash command sequences, routes port-mapped preview proxy connections, and handles screen stream WebRTC signaling.
+Last reviewed: 2026-07-31
 
----
+## Recruiter-Time Project Images
 
-## 1. `DockerTerminalService.java`
+The Spring Boot backend uses Docker Java against the configured `docker.host`, defaulting to `unix:///var/run/docker.sock`.
 
-Manages the lifecycle of Docker containers and executes command sequences inside them.
+Docker images are prepared before candidates join, but only from an explicit
+preparation commit:
 
-```java
-@Service
-@Slf4j
-public class DockerTerminalService {
-    public final DockerClient dockerClient;
-    private final ConcurrentHashMap<String, String> activeContainers = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, java.time.Instant> lastActivity = new ConcurrentHashMap<>();
+- Wizard navigation, draft identity creation, activation selection, ZIP upload,
+  and starter-file edits persist data without invoking Docker.
+- `PUT /api/recruiter/projects/{projectId}/finalize` saves the complete recruiter
+  payload and synchronously builds the archived project image once.
+- Owner-scoped project preparation/retry may rebuild legacy or failed projects.
 
-    public DockerTerminalService() {
-        DefaultDockerClientConfig config = DefaultDockerClientConfig.createDefaultConfigBuilder().build();
-        DockerCmdExecFactory dockerCmdExecFactory = new JerseyDockerCmdExecFactory();
-        this.dockerClient = DockerClientBuilder.getInstance(config)
-                .withDockerCmdExecFactory(dockerCmdExecFactory)
-                .build();
-    }
+`ProjectImageService` serializes builds per project and uses a unique immutable tag for every revision. Each artifact mapping is persisted in MongoDB collection `project_images` with `BUILDING`, `READY`, `FAILED`, or `RETIRED` state, archive/Dockerfile provenance, Docker image ID, and timestamps. Docker layer bytes remain in the configured Docker engine. `Project.imageStatus` and `Project.currentImageId` point to the published revision.
+
+A replacement becomes current only after Docker reports a successful image ID and the READY mapping is saved. The former READY mapping is then retired and its old Docker tag is removed. If replacement fails, its mapping is marked FAILED, the previous image is not retired, and the project is not candidate-ready.
+
+The recruiter Dockerfile remains authoritative for its base image, dependencies, command, and final user. The prepared build adds an editable copy of the starter project at `/workspace`, then restores the recruiter Dockerfile's final user.
+
+Project dotenv values are deliberately not copied into that build context or baked into an image layer. Final save validates/encrypts them and snapshots the ciphertext/revision on the immutable `ProjectImage` mapping. Candidate container creation decrypts only the selected READY mapping and passes its normalized `KEY=VALUE` entries through Docker environment configuration. No `.env` file is created in `/workspace`, and public project/session APIs never return the values.
+
+Obvious environment-inspection commands such as `env`, `printenv`, `/proc/*/environ`, `process.env`, and `os.environ` are never automatically allowed by `TerminalCommandPolicy`; they require recruiter review. This is defense in depth, not a cryptographic boundary: code running inside a container can generally inspect that container's process environment. Runtime credentials must therefore be assessment-scoped and short-lived; stronger secrecy from untrusted candidate code requires a separate secret-using service/broker rather than placing the credential in the candidate execution container.
+
+## Candidate Workspace Creation
+
+Candidate terminal setup requires:
+
+- An authorized, unexpired `ProjectSession` owned by the verified candidate email.
+- A project whose `imageStatus` is `READY`.
+- The active READY `ProjectImage` referenced by `currentImageId`.
+
+Candidate join never builds, pulls, retags, or falls back to a generic image. It creates an isolated container directly from the READY project image. If the mapping or local image is missing, setup returns actionable preparation feedback.
+
+Provisioning is single-flight per candidate project-session. Concurrent WebSocket connections subscribe to one cached lookup/create/save operation instead of queueing blocking permits or competing Docker calls. The in-flight entry is removed when it terminates; a later reconnect then re-checks persistence and reuses the running container.
+
+Interactive containers override the image entrypoint with a keep-alive shell process so short-lived recruiter commands cannot make the workspace exit before terminal attachment. They retain server-controlled TTY, `/workspace`, bridge network, memory/CPU limits, and random host bindings for ports 3000, 5173, 8080, and 4200.
+
+The saved `TerminalSession` includes container ID/name, candidate/session binding, project-image mapping/tag, status, creation time, and deadline.
+
+## Fixed Lifetime Contract
+
+```text
+ProjectAccess.startedAt + Project.estimatedMinutes = ProjectSession.expiresAt
+ProjectSession.expiresAt = TerminalSession.expiresAt
 ```
-*   `@Service`: Marks this class as a Spring Service component.
-*   `activeContainers`: Maps WebSocket session IDs to active Docker container IDs.
-*   `lastActivity`: Tracks the last instant of user activity for each session, used for inactivity garbage collection.
-*   `DockerTerminalService()`: Constructor initializes the connection to the host Docker daemon using standard configurations and the Jersey HTTP execution factory.
 
-```java
-    public Mono<String> createAndStartContainer(String image, String projectId) {
-        return Mono.fromCallable(() -> {
-            String containerName = "mutex_term_" + projectId + "_" + UUID.randomUUID().toString().substring(0, 8);
-            
-            // Create container with resource limits and expose common web ports to random host ports
-            CreateContainerResponse container = dockerClient.createContainerCmd(image)
-                    .withName(containerName)
-                    .withTty(true)
-                    .withAttachStdin(true)
-                    .withAttachStdout(true)
-                    .withAttachStderr(true)
-                    .withWorkingDir("/workspace")
-                    .withExposedPorts(ExposedPort.tcp(3000), ExposedPort.tcp(5173), ExposedPort.tcp(8080), ExposedPort.tcp(4200))
-                    .withHostConfig(HostConfig.newHostConfig()
-                            .withMemory((long) memoryMb * 1024 * 1024)
-                            .withCpuQuota(cpuQuota)
-                            .withNetworkMode("bridge")
-                            .withAutoRemove(false)
-                            .withPortBindings(
-                                    new PortBinding(Binding.empty(), ExposedPort.tcp(3000)),
-                                    new PortBinding(Binding.empty(), ExposedPort.tcp(5173)),
-                                    new PortBinding(Binding.empty(), ExposedPort.tcp(8080)),
-                                    new PortBinding(Binding.empty(), ExposedPort.tcp(4200))
-                            ))
-                    .exec();
+Browser disconnect, terminal inactivity, an idle editor, or ordinary Submit
+never ends the container early. Confirmed
+`POST /api/candidate/projects/{sessionId}/finish` stops/removes it for explicit
+early completion. New terminal sessions also schedule cleanup at the exact
+persisted expiry; the timeout endpoint stops/removes every running container
+before recording deadline completion. Exact-deadline and minute-based cleanup
+remain idempotent fallback paths for offline/abandoned browsers and restarts,
+and mark terminal rows `STOPPED`.
 
-            dockerClient.startContainerCmd(container.getId()).exec();
-            return container.getId();
-        }).subscribeOn(Schedulers.boundedElastic());
-    }
+| Candidate event | Container action | TerminalSession status |
+|---|---|---|
+| WebSocket disconnect/reload | Keep workspace | `RUNNING` |
+| Terminal inactivity | Keep workspace | `RUNNING` |
+| Run tests | Execute inside current container | `RUNNING` |
+| Ordinary Submit | Execute tests and keep workspace | `RUNNING` |
+| Finish Test | Stop and remove every session container | `STOPPED` |
+| Timeout endpoint | Stop and remove every session container | `STOPPED` |
+| Exact/scheduled expiry | Stop and remove elapsed containers | `STOPPED` |
+
+`DockerTerminalService.stopCandidateSession` first clears an in-flight
+provisioning entry, then queries every `RUNNING` terminal row for the candidate
+project-session. It sequentially stops and removes each container and persists
+each row as `STOPPED`. This multi-row cleanup is intentional compatibility for
+historical duplicate runtime rows.
+
+Stop/remove operations are idempotent. Finish or timeout retry must not fail
+merely because the container was already removed by an exact-deadline task.
+
+## WebSocket Setup
+
+`TerminalWebSocketHandler`:
+
+1. Parses the supplied invitation-scoped JWT and rejects
+   invalid/expired/non-candidate sockets.
+2. Resolves the JWT tenant and rejects a deactivated organization before
+   container or shell work.
+3. Loads the same-email, token-project project session through the active, OTP-verified,
+   fixed-deadline candidate-access guard.
+4. Resolves the project's persisted READY image mapping.
+5. Gets or creates the one deadline-bound container for that candidate session.
+6. Rechecks that the WebSocket is still open before attaching a shell, so a development StrictMode/reload socket that already disconnected cannot create a second attachment.
+7. Emits safe terminal-facing failure copy while retaining detailed infrastructure errors only in server logs.
+8. Attaches a TTY shell and bridges xterm input/output.
+
+There is no candidate-time Dockerfile/archive selection. Candidate email comes from the project session, never from a client container request.
+
+The current browser transport still places the candidate JWT in the WebSocket
+query string because browsers cannot add an Authorization header to the native
+WebSocket constructor. The handler validates it, but a production-reviewed
+short-lived socket ticket and restricted origin policy remain hardening work.
+
+## Command Approval
+
+`TerminalCommandPolicy` lets routine navigation, inspection, runtime, and
+project build/test commands proceed immediately. It never treats shell
+chaining, pipes, redirects, command substitution, destructive/privileged/
+network commands, or write-capable Git operations as automatically allowed.
+
+When review is required, the handler withholds Enter, stores one in-process
+request containing project/session/candidate/command/time, and tells the
+candidate that the recruiter was notified. The owning recruiter reads pending
+requests from:
+
+- `GET /api/terminal/approvals` for the authenticated recruiter's complete
+  pending feed across owned projects.
+- `GET /api/terminal/approvals/{projectId}`
+- `POST /api/terminal/{sessionId}/approve-command?approved=true|false`
+
+Both operations require `RECRUITER`; the service resolves project ownership
+before returning or applying anything. Approval forwards the withheld Enter;
+rejection sends Ctrl+C. The request is removed after one accepted decision or
+when the candidate's last terminal socket closes.
+
+The recruiter notification center also reads candidate-authored interview
+messages after a cursor through
+`GET /api/interview/chat/recruiter/notifications?after={ISO-8601 instant}`.
+The query is limited to projects owned by the authenticated recruiter and is
+ordered by message time.
+
+Normal interview-chat history and writes pass through `InterviewChatService`.
+Candidate access requires the authenticated email to own an active unexpired
+project session. Recruiter access requires project ownership and an active
+candidate grant. The server derives the persisted sender and timestamp and
+does not trust those request-body fields.
+
+Pending decisions are intentionally process-memory state because they refer to
+a live shell line. A backend restart closes that shell; after reconnect, the
+candidate must enter the command again. This workflow policy is not a security
+sandbox, so container isolation/resource/network controls remain mandatory.
+
+## Test Execution
+
+Automated tests run in the candidate's existing running container. This evaluates the code the candidate actually edited and does not create a second pristine container. Test execution verifies candidate/session ownership, requires an unexpired session, and requires the candidate terminal to be open.
+
+Tests never replace, stop, or remove the candidate workspace. The shared workspace remains alive until its fixed interview deadline.
+
+`POST /api/execution/projects/{sessionId}/run` returns the current result only.
+`POST /api/candidate/projects/{sessionId}/submit` runs the same evaluator and
+then stores latest passed/total/timing metrics on `ProjectSession`. Neither
+operation changes terminal state.
+
+The execution service resolves the newest tenant-scoped `RUNNING`
+`TerminalSession` and uses its container ID. If none exists it returns:
+
+```text
+Open the challenge terminal before running tests.
 ```
-*   `createAndStartContainer(...)`: Spins up a new Docker container from the challenge image.
-*   `withExposedPorts(...)`: Exposes common web application ports (`3000`, `5173`, `8080`, `4200`) inside the container environment.
-*   `withNetworkMode("bridge")`: **Critical Networking Modification.** Switches to "bridge" mode to allow local network proxying so candidate web servers can be reached.
-*   `withPortBindings(...)`: Binds internal container ports to random available ephemeral ports on the host.
-*   `withHostConfig(...)`: Places resource limits on the container memory and CPU quota.
-*   `subscribeOn(Schedulers.boundedElastic())`: Offloads blocking Docker API client calls to the elastic thread pool.
 
-```java
-    public Mono<Integer> getMappedHostPort(String containerId, int containerPort) {
-        return Mono.fromCallable(() -> {
-            var inspect = dockerClient.inspectContainerCmd(containerId).exec();
-            var bindings = inspect.getNetworkSettings().getPorts().getBindings();
-            var portBinding = bindings.get(new ExposedPort(containerPort, com.github.dockerjava.api.model.InternetProtocol.TCP));
-            if (portBinding != null && portBinding.length > 0) {
-                return Integer.parseInt(portBinding[0].getHostPortSpec());
-            }
-            throw new RuntimeException("Port " + containerPort + " is not mapped.");
-        }).subscribeOn(Schedulers.boundedElastic());
-    }
+It never builds or starts a replacement container as an execution fallback.
+
+## Finish Test Runtime Contract
+
+`ProjectSessionService.finishProjectSession` invokes
+`stopCandidateSession(sessionId)` before persisting `COMPLETED`. If Docker
+cleanup fails, the finish request must not claim a fully completed transition
+while a known runtime remains. On success:
+
+```text
+ProjectSession.status = COMPLETED
+ProjectSession.submittedAt = server current time
+TerminalSession.status = STOPPED
 ```
-*   `getMappedHostPort(...)`: Queries Docker to resolve the random ephemeral host port assigned to a container's internal service port.
-*   `inspectContainerCmd(...)`: Invokes Docker client container inspection.
-*   `bindings.get(...)`: Finds the host port mapped to the requested TCP port.
-*   `subscribeOn(Schedulers.boundedElastic())`: Runs this blocking retrieval reactively on a bounded elastic thread pool.
 
-```java
-    public Mono<Void> stopAndRemoveContainer(String containerId) {
-        return Mono.fromRunnable(() -> {
-            try {
-                dockerClient.stopContainerCmd(containerId).withTimeout(5).exec();
-                dockerClient.removeContainerCmd(containerId).exec();
-                log.info("Stopped and removed container: {}", containerId);
-            } catch (Exception e) {
-                log.error("Error stopping container {}: {}", containerId, e.getMessage());
-            }
-        }).subscribeOn(Schedulers.boundedElastic()).then();
-    }
-```
-*   `stopAndRemoveContainer(...)`: Stops a container (with a 5-second grace period) and deletes it to free up resources.
+Latest ordinary-submission metrics are not cleared or recomputed by Finish.
+Screen capture finalization is initiated by the browser before `/finish`; the
+terminal service has no authority over browser MediaRecorder state.
 
-```java
-    public void registerContainer(String sessionId, String containerId) {
-        activeContainers.put(sessionId, containerId);
-        lastActivity.put(sessionId, java.time.Instant.now());
-    }
+## Deadline Close Contract
 
-    public void unregisterContainer(String sessionId) {
-        activeContainers.remove(sessionId);
-        lastActivity.remove(sessionId);
-    }
+Terminal setup reuses `ProjectSessionService.getAuthorizedCandidateSession`,
+so the persisted candidate deadline is checked before Docker provisioning or
+shell attachment. Expected authorization failures close the socket with a
+stable private WebSocket code:
 
-    public Mono<Void> updateLastActivity(String sessionId) {
-        return Mono.fromRunnable(() -> lastActivity.put(sessionId, java.time.Instant.now()))
-                .subscribeOn(Schedulers.parallel()).then();
-    }
-```
-*   Manages memory maps for candidate WebSocket sessions.
+- `4001`: the fixed interview deadline has expired.
+- `4003`: candidate terminal access is forbidden or unauthorized.
+- `4004`: the candidate session no longer exists.
+- `4008`: the owning tenant was deactivated; the browser must clear the
+  ordinary session and show contact-administrator guidance.
 
-```java
-    @Scheduled(fixedRate = 60000)
-    public void cleanupIdleContainers() {
-        java.time.Instant now = java.time.Instant.now();
-        lastActivity.forEach((sessionId, lastTime) -> {
-            if (java.time.Duration.between(lastTime, now).toMinutes() >= 30) {
-                String containerId = activeContainers.get(sessionId);
-                if (containerId != null) {
-                    log.info("Container {} has been idle for 30 minutes. Initiating shutdown.", containerId);
-                    stopAndRemoveContainer(containerId)
-                            .doOnSuccess(v -> unregisterContainer(sessionId))
-                            .subscribe();
-                }
-            }
-        });
-    }
-}
-```
-*   `cleanupIdleContainers()`: **Garbage Collector.** Scheduled cron runs every 60 seconds. Checks if a session has had no keystrokes for 30 minutes, automatically stopping and deleting the container to prevent resource leaks.
+These closes are terminal and the browser must not reconnect. Unexpected
+infrastructure failures remain retryable. Expected deadline rejection is
+logged once at informational level rather than producing repeated exception
+stacks.
 
----
+## Safety and Cleanup
 
-## 2. `TerminalWebSocketHandler.java`
+- Docker and ZIP/filesystem blocking work runs on bounded elastic.
+- ZIP build extraction rejects paths escaping the temporary build root.
+- ZIP build extraction rejects secret-key files, oversized expansion, and
+  excessive archive entries.
+- Candidate file trees omit `.mutex-runtime.Dockerfile`, `.env`, `.env.*`, and
+  `*.env`. Direct candidate reads and writes to the same protected names return
+  not found, so guessing a hidden path cannot bypass the tree filter.
+- The generated runtime Dockerfile removes itself from `/workspace` after the
+  build context is copied. Runtime environment values remain Docker
+  environment injection and are never materialized as candidate-visible env
+  files.
+- Partial container start/persistence failure removes the orphan container.
+- Failed unpublished and retired image tags are cleaned up without replacing the published mapping prematurely.
+- Stop/remove operations remain idempotent.
+- No client may supply an image, image mapping, container ID, host port, resource limit, or Docker command.
+- Bridge networking, WebSocket origin/query-token transport, signalling
+  frame/rate bounds, and preview authorization still require further
+  production hardening. Screen sender/receiver identity and ownership are
+  validated before relay registration.
+## Operational pagination
 
-Handles TTY inputs, buffers typed command keys, intercepts unsafe patterns, routes shell streams, and publishes command approval notifications to recruiters.
-
-```java
-@Component
-@RequiredArgsConstructor
-@Slf4j
-public class TerminalWebSocketHandler implements WebSocketHandler {
-    private final DockerTerminalService dockerTerminalService;
-    private final ProjectSessionRepository projectSessionRepository;
-    private final TerminalSessionRepository terminalSessionRepository;
-    private final ProjectRepository projectRepository;
-    private final PracticeUserRepository practiceUserRepository;
-    private final RecruiterUserRepository recruiterUserRepository;
-
-    private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
-    private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
-    private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
-    
-    // Command interception state
-    private final Map<String, StringBuilder> lineBuffers = new ConcurrentHashMap<>();
-    private final Map<String, Boolean> pendingApproval = new ConcurrentHashMap<>();
-    
-    // Recruiter approval sinks
-    private final Map<String, Sinks.Many<Map<String, String>>> recruiterNotificationSinks = new ConcurrentHashMap<>();
-
-    private static final List<String> SAFE_COMMANDS = List.of(
-            "npm", "node", "ls", "cat", "cd", "pwd", "echo", "clear", 
-            "mkdir", "touch", "rm", "mv", "cp", "git", "yarn", "pnpm", "npx"
-    );
-```
-*   `TerminalWebSocketHandler`: WebFlux WebSocket handler.
-*   `lineBuffers`: Stores keystroke buffers mapped by websocket session ID to reconstruct entire commands.
-*   `pendingApproval`: Tracks blocked sessions waiting for recruiter input. Key is project session ID.
-*   `recruiterNotificationSinks`: Maps project IDs to multicast SSE Sinks to stream command authorization notifications.
-*   `SAFE_COMMANDS`: Whitelisted commands. Non-whitelisted commands (e.g., custom scripts, database runs) require recruiter approval.
-
-```java
-    public void approveCommand(String sessionId) {
-        pendingApproval.put(sessionId, false);
-        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
-        for (String wsSessionId : sessions) {
-            PipedOutputStream out = inputStreams.get(wsSessionId);
-            if (out != null) {
-                try {
-                    out.write("\r".getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                } catch (IOException ignored) {}
-            }
-            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
-            if (sink != null) sink.tryEmitNext("\r\n\u001b[32mCommand Approved.\u001b[0m\r\n");
-        }
-    }
-
-    public void rejectCommand(String sessionId) {
-        pendingApproval.put(sessionId, false);
-        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
-        for (String wsSessionId : sessions) {
-            PipedOutputStream out = inputStreams.get(wsSessionId);
-            if (out != null) {
-                try {
-                    out.write(3); // Ctrl+C
-                    out.flush();
-                } catch (IOException ignored) {}
-            }
-            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
-            if (sink != null) sink.tryEmitNext("\r\n\u001b[31mCommand Rejected by Recruiter.\u001b[0m\r\n");
-        }
-    }
-```
-*   `approveCommand(sessionId)`: Marks the command as approved and writes a return carriage `\r` to the target session stdin to execute the command, outputting a green confirmation message to the candidate's terminal screen.
-*   `rejectCommand(sessionId)`: Rejects the command and writes control character `3` (`Ctrl+C`) to terminate the current input buffer, printing a red rejection warning message.
-
-```java
-        Mono<Void> incomingMono = session.receive()
-                .map(WebSocketMessage::getPayloadAsText)
-                .flatMap(command -> {
-                    PipedOutputStream out = inputStreams.get(wsSessionId);
-                    if (out != null) {
-                        try {
-                            StringBuilder buffer = lineBuffers.computeIfAbsent(wsSessionId, k -> new StringBuilder());
-                            
-                            // If currently pending approval, block all typing
-                            if (pendingApproval.getOrDefault(sessionId, false)) {
-                                return Mono.empty();
-                            }
-
-                            for (char c : command.toCharArray()) {
-                                if (c == '\r') {
-                                    String fullCmd = buffer.toString().trim();
-                                    if (!isSafeCommand(fullCmd)) {
-                                        pendingApproval.put(sessionId, true);
-                                        outputSink.tryEmitNext("\r\n\u001b[33mCommand '" + fullCmd + "' pending recruiter approval...\u001b[0m\r\n");
-                                        
-                                        // Notify recruiter
-                                        Sinks.Many<Map<String, String>> recruiterSink = recruiterNotificationSinks.get(sessionId);
-                                        if (recruiterSink != null) {
-                                            recruiterSink.tryEmitNext(Map.of(
-                                                "type", "COMMAND_APPROVAL",
-                                                "command", fullCmd,
-                                                "sessionId", sessionId
-                                            ));
-                                        }
-                                        buffer.setLength(0);
-                                        continue; // Do NOT write \r to out
-                                    } else {
-                                        buffer.setLength(0);
-                                    }
-                                } else if (c == 127 || c == '\b') { // Backspace
-                                    if (buffer.length() > 0) buffer.setLength(buffer.length() - 1);
-                                } else if (c == 3) { // Ctrl+C
-                                    buffer.setLength(0);
-                                } else {
-                                    buffer.append(c);
-                                }
-                                out.write(c);
-                            }
-                            out.flush();
-                            dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
-                        } catch (IOException e) {
-                            log.error("Write error", e);
-                        }
-                    }
-                    return Mono.empty();
-                })
-                .then();
-```
-*   `incomingMono`: Listens to keystroke events from the candidate.
-*   `pendingApproval.getOrDefault(...)`: Blocks typing input if a command is already held for recruiter moderation.
-*   `c == '\r'`: When a carriage return is received, the buffered command is matched against `isSafeCommand()`. If unsafe:
-    1. It blocks the terminal by setting `pendingApproval` to `true`.
-    2. Emits a yellow security warning to the candidate's output stream.
-    3. Emits a `COMMAND_APPROVAL` event containing the command and session ID to the recruiter's SSE sink.
-    4. Skips writing the `\r` character to the container stdin, preventing execution.
-
----
-
-## 3. `TerminalController.java`
-
-REST mappings supporting administrative recruiter interception actions and notifications.
-
-```java
-@RestController
-@RequestMapping("/api/terminal")
-@RequiredArgsConstructor
-@PreAuthorize("hasRole('RECRUITER')")
-public class TerminalController {
-
-    private final TerminalWebSocketHandler terminalWebSocketHandler;
-
-    @PostMapping("/{sessionId}/approve-command")
-    public Mono<ResponseEntity<Void>> approveCommand(
-            @PathVariable String sessionId,
-            @RequestParam boolean approved) {
-        
-        return Mono.fromRunnable(() -> {
-            if (approved) {
-                terminalWebSocketHandler.approveCommand(sessionId);
-            } else {
-                terminalWebSocketHandler.rejectCommand(sessionId);
-            }
-        }).thenReturn(ResponseEntity.ok().build());
-    }
-
-    @GetMapping(value = "/notifications/{projectId}", produces = org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
-    public reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<java.util.Map<String, String>>> getNotifications(@PathVariable String projectId) {
-        return terminalWebSocketHandler.subscribeToRecruiterNotifications(projectId)
-                .map(data -> org.springframework.http.codec.ServerSentEvent.<java.util.Map<String, String>>builder()
-                        .data(data)
-                        .build());
-    }
-}
-```
-*   `TerminalController`: Secured REST controller (recruiter access only).
-*   `approveCommand(...)`: Processes a recruiter decision. True triggers terminal input release and execution, false fires Ctrl+C termination.
-*   `getNotifications(...)`: Streams live SSE notifications for a specific `projectId` to the recruiter dashboard.
-
----
-
-## 4. `PreviewProxyController.java`
-
-Handles request proxying, enabling preview of full-stack services running inside candidate workspaces.
-
-```java
-@RestController
-@RequestMapping("/api/preview")
-@RequiredArgsConstructor
-@Slf4j
-public class PreviewProxyController {
-
-    private final DockerTerminalService dockerTerminalService;
-    private final TerminalSessionRepository terminalSessionRepository;
-    private final WebClient webClient = WebClient.builder().build();
-
-    @RequestMapping("/{sessionId}/{port}/**")
-    public Mono<Void> proxyRequest(
-            @PathVariable String sessionId,
-            @PathVariable int port,
-            ServerHttpRequest request,
-            ServerHttpResponse response) {
-        
-        return org.springframework.security.core.context.ReactiveSecurityContextHolder.getContext()
-                .map(ctx -> ctx.getAuthentication().getName())
-                .flatMap(username -> terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
-                        .switchIfEmpty(Mono.error(new RuntimeException("Terminal session not found or not running")))
-                        .flatMap(session -> dockerTerminalService.getMappedHostPort(session.getContainerId(), port))
-                )
-                .flatMap(hostPort -> {
-                    String path = request.getURI().getPath().replaceFirst("/api/preview/" + sessionId + "/" + port, "");
-                    if (path.isEmpty()) path = "/";
-                    String query = request.getURI().getQuery() != null ? "?" + request.getURI().getQuery() : "";
-                    
-                    String targetUrl = "http://localhost:" + hostPort + path + query;
-                    
-                    return webClient.method(request.getMethod() != null ? request.getMethod() : HttpMethod.GET)
-                            .uri(URI.create(targetUrl))
-                            .headers(headers -> {
-                                headers.putAll(request.getHeaders());
-                                headers.remove("Host");
-                            })
-                            .body(request.getBody(), DataBuffer.class)
-                            .exchangeToMono(clientResponse -> {
-                                response.setStatusCode(clientResponse.statusCode());
-                                response.getHeaders().putAll(clientResponse.headers().asHttpHeaders());
-                                response.getHeaders().remove("X-Frame-Options");
-                                response.getHeaders().remove("Content-Security-Policy");
-                                return response.writeWith(clientResponse.bodyToFlux(DataBuffer.class));
-                            });
-                })
-                .onErrorResume(e -> {
-                    log.error("Proxy error: {}", e.getMessage());
-                    response.setStatusCode(org.springframework.http.HttpStatus.BAD_GATEWAY);
-                    return response.setComplete();
-                });
-    }
-}
-```
-*   `PreviewProxyController`: Proxies requests dynamically to the running container port.
-*   `ReactiveSecurityContextHolder`: Validates recruiter/candidate context.
-*   `dockerTerminalService.getMappedHostPort(...)`: Resolves the mapped host port for the requested container port.
-*   `headers.remove("Host")`: Clears incoming host headers so target web client resolves the local port properly.
-*   `response.getHeaders().remove(...)`: Strips `X-Frame-Options` and `Content-Security-Policy` headers to permit rendering of the candidate app in frontend iframes.
-
----
-
-## 5. `ScreenStreamWebSocketHandler.java`
-
-Handles WebRTC signaling exchanges between the recruiter's and candidate's browser peers.
-
-```java
-@Component
-@Slf4j
-public class ScreenStreamWebSocketHandler implements WebSocketHandler {
-    private final ConcurrentHashMap<String, Sinks.Many<String>> senderSinks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Sinks.Many<String>> receiverSinks = new ConcurrentHashMap<>();
-
-    @Override
-    public Mono<Void> handle(WebSocketSession session) {
-        String path = session.getHandshakeInfo().getUri().getPath();
-        String[] parts = path.split("/");
-        if (parts.length < 5) return session.close(CloseStatus.BAD_DATA);
-
-        String projectId = parts[3];
-        String email = parts[4];
-        String query = session.getHandshakeInfo().getUri().getQuery();
-        String role = parseQueryParam(query, "role");
-
-        String channelKey = projectId + "_" + email;
-
-        if ("sender".equals(role)) {
-            return handleSender(session, channelKey);
-        } else if ("receiver".equals(role)) {
-            return handleReceiver(session, channelKey);
-        }
-        return session.close(CloseStatus.BAD_DATA);
-    }
-```
-*   `ScreenStreamWebSocketHandler`: Routes WebRTC signaling payloads.
-*   `channelKey`: Scopes messages to specific candidate-project pairs (`projectId` + `email`).
-*   `role`: Identifies browser peers (candidate as `sender`, recruiter as `receiver`).
-
-```java
-    private Mono<Void> handleSender(WebSocketSession session, String channelKey) {
-        Sinks.Many<String> senderSink = Sinks.many().multicast().onBackpressureBuffer();
-        senderSinks.put(channelKey, senderSink);
-
-        Mono<Void> inbound = session.receive()
-                .map(WebSocketMessage::getPayloadAsText)
-                .doOnNext(msg -> {
-                    Sinks.Many<String> recvSink = receiverSinks.get(channelKey);
-                    if (recvSink != null) recvSink.tryEmitNext(msg);
-                })
-                .then();
-
-        Mono<Void> outbound = session.send(senderSink.asFlux().map(session::textMessage));
-
-        return Mono.zip(inbound, outbound).then()
-                .doFinally(sig -> {
-                    senderSinks.remove(channelKey);
-                    log.info("Sender disconnected from stream channel: {}", channelKey);
-                });
-    }
-```
-*   `handleSender(...)`: Maps candidate signaling handlers. Pipes incoming messages to the receiver's sink, and routes outgoing streams back through the sender socket.
-
-```java
-    private Mono<Void> handleReceiver(WebSocketSession session, String channelKey) {
-        Sinks.Many<String> receiverSink = Sinks.many().multicast().onBackpressureBuffer();
-        receiverSinks.put(channelKey, receiverSink);
-
-        Mono<Void> inbound = session.receive()
-                .map(WebSocketMessage::getPayloadAsText)
-                .doOnNext(msg -> {
-                    Sinks.Many<String> sendSink = senderSinks.get(channelKey);
-                    if (sendSink != null) sendSink.tryEmitNext(msg);
-                })
-                .then();
-
-        Mono<Void> outbound = session.send(receiverSink.asFlux().map(session::textMessage));
-
-        return Mono.zip(inbound, outbound).then()
-                .doFinally(sig -> {
-                    receiverSinks.remove(channelKey);
-                    log.info("Receiver disconnected from stream channel: {}", channelKey);
-                });
-    }
-
-    private String parseQueryParam(String query, String name) {
-        if (query == null) return null;
-        for (String param : query.split("&")) {
-            String[] pair = param.split("=");
-            if (pair.length > 1 && pair[0].equals(name)) return pair[1];
-        }
-        return null;
-    }
-}
-```
-*   `handleReceiver(...)`: Maps recruiter signaling handlers, maintaining symmetric signaling queues.
-
----
-
-## 6. Models and Repositories
-
-*   **`TerminalSession.java`**: MongoDB entity. Fields: `id`, `sessionId`, `userId`, `containerId`, `containerName`, `status` (`RUNNING`/`STOPPED`), `createdAt`, `lastActivityAt`.
-*   **`TerminalSessionRepository.java`**: Fields: `findBySessionIdAndUserId(String sessionId, String userId)`, `findBySessionId(String sessionId)`.
+Pending command approvals are a bounded in-process operational queue exposed
+as `PageResponse<CommandApprovalRequest>`. Global reads authorize every item
+against recruiter project ownership before slicing. Candidate file-tree reads
+enumerate only the requested 100-entry page and return a server-owned total;
+protected env/runtime paths and dependency/build output are excluded.

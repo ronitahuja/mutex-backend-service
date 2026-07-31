@@ -1,8 +1,69 @@
 # Java-Level Module Deep Dive: `ai`
 
-This document provides the exact line-by-line, code-block style explanation of the **AI** module. This module provides a built-in "Copilot" for the candidate. It handles SSE (Server-Sent Events) streaming for real-time ChatGPT-like responses, integrates Model Context Protocol (MCP) tools via stdio processes, handles dynamic LLM provider switching (OpenAI, Anthropic Claude, Google Gemini), and uses Vector Embeddings backed by Redis for Retrieval-Augmented Generation (RAG) against the candidate's custom workspace code.
+Last reviewed: 2026-07-31
+
+This document provides the code-level explanation of the **AI** module. This module provides a built-in "Copilot" for the candidate. It handles SSE (Server-Sent Events) streaming for real-time ChatGPT-like responses, integrates Model Context Protocol (MCP) tools via stdio processes, handles dynamic LLM provider switching (OpenAI, OpenRouter, Anthropic Claude, Google Gemini), and uses durable MongoDB embeddings with Atlas Vector Search for Retrieval-Augmented Generation (RAG) against the candidate's custom workspace code.
 
 ---
+
+## Current OpenRouter integration
+
+- Recruiter AI Settings submits `{ provider: "openrouter", apiKey }` to the authenticated `POST /api/recruiter/llm/models/fetch` endpoint.
+- `LlmModelFetchService` calls the fixed official `https://openrouter.ai/api/v1/models?output_modalities=text` URL with Bearer authentication and `X-OpenRouter-Title: Mutex`.
+- The service uses a catalog-specific `WebClient` with an 8 MiB response ceiling. Non-success responses are consumed once and translated without exposing the provider response body: invalid keys/credits/permissions are form-level errors, 429 remains rate-limit feedback, and provider/network failures return 502.
+- An OpenRouter 401 is intentionally mapped to local HTTP 400. Local HTTP 401 is reserved for the recruiter's Mutex session, and returning it for an upstream provider key would incorrectly trigger frontend logout.
+- The idempotent OpenRouter catalog GET retries one `WebClientRequestException` after 500 ms. The retry filter excludes provider HTTP statuses and preserves the original transport exception when exhausted; chat completions and tool calls do not inherit this retry.
+- Model IDs are returned unchanged because OpenRouter requires provider-qualified slugs such as `openai/gpt-4o` or `google/gemini-...`.
+- Model discovery returns separate input/context and output/completion metadata. OpenRouter input uses `context_length`; output prefers `top_provider.max_completion_tokens` and otherwise uses a conservative bounded fallback.
+- `OpenRouterApi` extends `OpenAiApi` with the fixed `https://openrouter.ai/api/v1` base. It reuses the normalized OpenAI chat-completions SSE and tool-call parser. `LlmSsePayload` accepts both original `data:` frames and WebClient-decoded JSON while ignoring completion/metadata-only events.
+- `LlmApiFactory` recognizes `OPENROUTER` explicitly. It also recognizes the actual frontend values `ANTHROPIC` and `GOOGLE` as aliases for the Claude and Gemini adapters.
+- Recruiter project create/update now carries `llmOptions`. Raw keys are encrypted with `EncryptionUtil` before persistence and cleared from the stored object. Because credential fields are omitted from JSON responses, update preserves existing encrypted material by stable option ID when a sanitized option is saved again.
+- Candidate-session creation snapshots encrypted credentials. `AiChatService` decrypts only a short-lived runtime copy before constructing the provider client.
+- OpenRouter has two deliberately separate credential paths. The ignored global `OPENROUTER_API_KEY` is used only for system code indexing and semantic query embeddings. Recruiter-provided OpenRouter keys remain encrypted, project-scoped chat settings and are never substituted for the system indexing credential.
+
+Security note: both raw and encrypted embedded credential fields are excluded
+from normal project HTTP serialization and Lombok diagnostic strings.
+`FetchModelsRequest.apiKey` is also excluded from diagnostic strings. The only
+readback is the recruiter-only project/option credential endpoint, which checks
+project ownership before decrypting the original API key for the edit form.
+Encryption still depends on a strong ignored `ENCRYPTION_KEY`; never use the
+tracked example/default value in a deployed environment.
+
+## Current token, capability, MCP, and skills contract
+
+This section is authoritative when an older code excerpt later in this deep dive differs.
+
+- Each project `LlmOption` stores `inputTokenLimit`, `outputTokenLimit`, exactly one capability mode in the existing array field, an optional recruiter `systemPrompt`, encrypted write-only MCP configuration, selected `allowedTools`, and optional `skillArchiveKey`. Sanitized updates preserve encrypted credentials by stable option ID. System prompts are trimmed at the project write boundary, blank input is cleared, and non-blank input is limited to 8,000 characters.
+- Candidate-session creation snapshots the project options. Chat runtime reads limits from that database snapshot; a candidate request cannot choose or raise them.
+- `TokenQuotaService` uses Redis keys scoped to candidate project-session and stable LLM-option identity. Before every provider request, an atomic Lua script rejects exhausted input/output, reserves output to prevent concurrent overspend, and sets expiry through the assessment deadline plus a cleanup buffer.
+- Input preflight conservatively includes system/project/skills context, bounded history, tool schemas, and prior tool results. Reservations reconcile to provider usage metadata where available; UTF-8 size is the safe fallback.
+- The remaining reserved output value is passed into the actual request: OpenAI/OpenRouter and Claude use `max_tokens`; Gemini uses `generationConfig.maxOutputTokens`. The former hard-coded `2048` is no longer used.
+- OpenAI/OpenRouter request streaming usage, Claude reads `message_start`/`message_delta` usage, and Gemini reads `usageMetadata`.
+- Provider/transport failures propagate as sanitized errors so the in-flight Redis reservation can be released; they are not saved or counted as artificial assistant text.
+- Capability mode is an enforcement input. `ProjectService.normalizeExclusiveCapabilities` writes exactly `["text"]` or `["action"]`: missing state becomes text, legacy dual state becomes action, and unsupported values fail validation. Text-only never initializes MCP or advertises tools, even if configuration is stored. Action Model includes normal text generation and advertises only live MCP tools whose names also appear in persisted `allowedTools`.
+- `POST /api/recruiter/llm/tools/discover` validates the supported stdio JSON configuration, starts the MCP server, returns tool names/descriptions, and closes it. Unselected tool calls are rejected before execution.
+- OpenAI/OpenRouter, Claude, and Gemini use provider-native tool-call and tool-result follow-up message formats.
+- `POST /api/recruiter/projects/{projectId}/skills/upload` accepts an owner-authorized ZIP. Markdown, MDC, and text entries become additional instructions only through the selected option.
+- MCP command validation and argument bounds are guardrails, not a process sandbox. Deployment must restrict executable packages and process filesystem/network authority.
+- `CandidatePromptPolicy` wraps project context, the selected LLM option's recruiter system prompt, skills, retrieval, and tool data with immutable confidentiality rules. The composed value is passed as the provider-native system instruction on every candidate request and repeated agentic tool iteration. Recruiter text can add challenge-specific behavior and guardrails but cannot override the surrounding platform policy. Candidate responses must not reveal hidden/system prompts, environment-variable names or values, dotenv content, credentials, secrets, tool definitions, security controls, or platform internals; `LlmOptionPublic` omits the recruiter prompt.
+- The same immutable policy requires every candidate-facing provider response to
+  be valid GitHub-Flavored Markdown. It asks for useful headings/lists, Markdown
+  tables for structured comparisons, sparing bold emphasis, inline code, and
+  language-tagged fenced code while prohibiting raw HTML and whole-response
+  code fences. The format rule is repeated after untrusted prompt sections so
+  recruiter/project/skill text cannot override it.
+- Candidate AI history is multi-threaded in the existing `chat_sessions`
+  collection. `GET /api/chat/{projectSessionId}/sessions` returns owned
+  summaries ordered by latest update, `POST .../sessions` creates an independent
+  thread, and `GET .../sessions/{chatSessionId}` opens one owned thread.
+  `ChatRequest.chatSessionId` binds streaming and bounded provider history to
+  that thread. The legacy `/history` route resolves the latest thread for
+  compatibility.
+- Every thread stores a generated first-prompt title and its latest
+  `llmOptionId`. Repository queries always include project-session ID, candidate
+  user ID, and active state; a guessed cross-candidate thread ID returns 404.
+  `/api/chat/**` is explicitly restricted to `CANDIDATE`.
+- `CodeIndexingService` excludes dotenv, credential, certificate/private-key, dependency, and editor-metadata paths. A run is `COMPLETED` only after at least one non-empty embedding is persisted in MongoDB and the Atlas Vector Search index is queryable; sharing also requires a positive `indexedChunkCount` and a usable current-model Mongo document.
 
 ## 1. `AiChatController.java`
 
@@ -17,7 +78,6 @@ Handles HTTP endpoints for interacting with the AI.
 @Tag(name = "AI Chat", description = "AI-powered code assistance")
 public class AiChatController {
     private final AiChatService aiChatService;
-    private final CodeIndexingService codeIndexingService;
 ```
 *   `@RestController`: Declares that this class is a Spring REST controller where handler methods automatically write directly to the response body.
 *   `@RequestMapping("/api/chat")`: Defines the base URI path `/api/chat` for all handlers in this controller.
@@ -25,20 +85,23 @@ public class AiChatController {
 *   `@Slf4j`: Auto-generates a Lombok-managed SLF4J logger instance (`log`).
 *   `@SecurityRequirement(name = "Bearer Authentication")`: Swagger metadata instructing API clients that JWT Bearer tokens are required.
 *   `@Tag(name = "AI Chat", ...)`: Categorizes these endpoints under the "AI Chat" section in OpenAPI docs.
-*   `aiChatService` and `codeIndexingService`: Injected dependencies to coordinate chat flows and code indexing.
+*   `aiChatService`: Injected dependency for authenticated chat/history flows. Project preparation is not exposed from this candidate/chat controller.
 
 ```java
     @PostMapping(value = "/{projectId}/message", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @Operation(summary = "Send a message and receive SSE-streamed response")
-    public Flux<String> sendMessage(
+    public Flux<ServerSentEvent<ChatStreamChunk>> sendMessage(
             @PathVariable String projectId,
             @Valid @RequestBody ChatRequest request,
             Authentication authentication) {
-        return aiChatService.sendMessage(projectId, authentication.getName(), request);
+        return aiChatService.sendMessage(projectId, authentication.getName(), request)
+                .map(chunk -> ServerSentEvent.builder(new ChatStreamChunk(chunk))
+                        .event("message")
+                        .build());
     }
 ```
 *   `@PostMapping(value = "/{projectId}/message", produces = MediaType.TEXT_EVENT_STREAM_VALUE)`: Configures a POST endpoint to handle incoming chat messages. Specifying `produces = MediaType.TEXT_EVENT_STREAM_VALUE` enforces Server-Sent Events (SSE) streaming.
-*   `Flux<String>`: Returns a reactive stream of string chunks asynchronously representing the AI response word-by-word.
+*   `Flux<ServerSentEvent<ChatStreamChunk>>`: Frames every generated text chunk as an explicit named SSE event. The JSON `content` field preserves leading spaces/newlines that raw SSE string payloads can otherwise interpret as framing.
 *   `@PathVariable String projectId`: Extracts the project session identifier from the URI path.
 *   `@Valid @RequestBody ChatRequest request`: Validates and deserializes the incoming JSON body containing message content, currently active file path, and optional LLM Option parameters.
 *   `Authentication authentication`: Spring Security context representation containing the authenticated user ID (`authentication.getName()`).
@@ -69,18 +132,22 @@ public class AiChatController {
 *   `aiChatService.clearHistory(...)`: Wipes all chat logs from MongoDB for this candidate and project session.
 *   `thenReturn(...)`: Pushes a standard success message response envelope upon complete execution of the deletion flow.
 
+Project preparation is owner-scoped under the recruiter controller:
+
 ```java
-    @PostMapping("/{projectId}/index")
-    public Mono<ApiResponse<Void>> indexProject(
-            @PathVariable String projectId) {
-        return codeIndexingService.indexProject(projectId)
-                .thenReturn(ApiResponse.successMessage("Project indexing started"));
-    }
+@PostMapping("/projects/{projectId}/index")
+public Mono<ApiResponse<Project>> indexProject(
+        @PathVariable String projectId,
+        Authentication authentication) {
+    String recruiterId = authentication.getName();
+    return projectService.getProjectById(projectId, recruiterId)
+            .then(codeIndexingService.indexProject(projectId))
+            .then(projectService.getProjectById(projectId, recruiterId))
+            .map(project -> ApiResponse.success("Project indexing started", project));
 }
 ```
-*   `@PostMapping("/{projectId}/index")`: Exposes an endpoint to manually trigger indexing of project files.
-*   `codeIndexingService.indexProject(...)`: Runs semantic vector generation against the workspace files.
-*   `thenReturn(...)`: Returns an immediate acknowledgment that the background process has been kicked off.
+
+The initial owned-project lookup is the authorization boundary. There is no generic `/api/chat/{projectId}/index` mutation. A project ZIP upload starts the normal full background index; this endpoint is the explicit full retry. Recruiter file update/delete also triggers a full project embedding replacement, while final Save prepares Docker without repeating indexing.
 
 ---
 
@@ -100,14 +167,14 @@ public class AiChatService {
     private final CodeIndexingService codeIndexingService;
     private final LlmApiFactory llmApiFactory;
     private final WebClient.Builder webClientBuilder;
-    private final LocalStorageService localStorageService;
+    private final R2StorageService r2StorageService;
 ```
 *   `@Service`: Marks this class as a stereotypic Spring Service bean.
 *   `MAX_HISTORY = 10`: Limits the chat window context size to prevent bloating prompts and exceeding model token limits.
 *   `MAX_SMALL_PROJECT_BYTES = 50 * 1024`: Defines the threshold (50KB) under which a project's entire directory contents are included in the prompt.
-*   `llmApiFactory`: Dynamic builder to instantiate APIs for Gemini, Claude, or OpenAI.
+*   `llmApiFactory`: Dynamic builder to instantiate APIs for Gemini, Claude, OpenAI, or OpenRouter.
 *   `webClientBuilder`: Injected builder to create reactive WebClient instances.
-*   `localStorageService`: Handles retrieval of skill zip files and custom rules.
+*   `r2StorageService`: Retrieves project/skill ZIP objects from the configured Cloudflare R2 bucket.
 
 ```java
     public Flux<String> sendMessage(String projectId, String userId, ChatRequest request) {
@@ -135,14 +202,19 @@ public class AiChatService {
                                         }
 
                                         LlmOption finalSelectedOption = selectedOption;
-                                        String skillS3Key = finalSelectedOption != null ? finalSelectedOption.getSkillS3Key() : null;
+                                        String skillArchiveKey = finalSelectedOption != null ? finalSelectedOption.getSkillArchiveKey() : null;
 ```
 *   `getOrCreateSession(...)`: Retrieves the current candidate session's active message list.
+*   Candidate-session validation uses the shared canonical `ACTIVE` plus future fixed-deadline predicate, matching terminal, interview chat, execution, and screen signalling. A manually lowercased `active` value and a future-deadline legacy `SUBMITTED` row are normalized by the candidate workspace/read path rather than causing AI-only `403` responses.
+*   Ordinary Submit leaves the session `ACTIVE`, so it must not clear AI
+    threads, reject a subsequent message, or return `Candidate chat is no
+    longer active`. Explicit Finish Test, timeout, expiry, revocation, or tenant
+    deactivation remains authoritative and blocks new candidate AI requests.
 *   `selectedOption`: Matches the `llmOptionId` specified in the request to the recruiter's configured models.
-*   `skillS3Key`: Retrieves the S3 key pointing to the custom skills ZIP file uploaded for this LLM Option.
+*   `skillArchiveKey`: R2 key for the custom skills ZIP uploaded for this LLM option.
 
 ```java
-                                        return fetchAndParseSkillZip(skillS3Key).flatMapMany(skillRules -> {
+                                        return fetchAndParseSkillZip(skillArchiveKey).flatMapMany(skillRules -> {
                                             if (finalSelectedOption == null || finalSelectedOption.getProvider() == null || finalSelectedOption.getApiKey() == null || finalSelectedOption.getApiKey().isEmpty()) {
                                                 return Flux.error(new ApiException("AI Model is not configured for this project.", org.springframework.http.HttpStatus.BAD_REQUEST));
                                             }
@@ -159,7 +231,7 @@ public class AiChatService {
 
                                             Double temperature = finalSelectedOption.getTemperature();
 ```
-*   `fetchAndParseSkillZip(skillS3Key)`: Reads the zipped custom markdown/rules files.
+*   `fetchAndParseSkillZip(skillArchiveKey)`: Reads the zipped custom markdown/rules files.
 *   `finalSysPrompt`: Injects the recruiter's customized system prompt, fallback prompt, and the active files context.
 *   `model` and `temperature`: Extracts configuration constraints. Errors are raised if parameters are invalid.
 
@@ -179,7 +251,7 @@ public class AiChatService {
 ```
 *   `sysPromptToUse`: Appends parsed skill markdown rules directly to the system prompt.
 *   `buildMessages(...)`: Constructs history arrays formatted as `role` and `content`.
-*   `llmApiFactory.createClient(...)`: Instantiates the exact provider interface (`ClaudeApi`, `GeminiApi`, or `OpenAiApi`) loaded with authorization headers.
+*   `llmApiFactory.createClient(...)`: Instantiates the exact provider interface (`ClaudeApi`, `GeminiApi`, `OpenAiApi`, or `OpenRouterApi`) loaded with provider-appropriate authorization headers.
 
 ```java
                                             return initializeMcpClient(finalSelectedOption)
@@ -216,41 +288,26 @@ public class AiChatService {
 *   Helper tuple packaging the running process handler along with its scanned tool schemas.
 
 ```java
-    private static final List<String> ALLOWED_MCP_COMMANDS = List.of("node", "npx", "python", "python3");
-
     private Mono<McpContainer> initializeMcpClient(LlmOption option) {
-        if (option == null || option.getMcpConfig() == null || option.getMcpConfig().isEmpty()) {
+        if (option == null
+                || option.getCapabilities() == null
+                || !option.getCapabilities().contains("action")
+                || option.getMcpConfig() == null
+                || option.getAllowedTools() == null
+                || option.getAllowedTools().isEmpty()) {
             return Mono.just(new McpContainer(null, new ArrayList<>()));
         }
-        
-        try {
-            Map<String, Object> config = new com.fasterxml.jackson.databind.ObjectMapper().readValue(option.getMcpConfig(), Map.class);
-            if ("stdio".equals(config.get("transport"))) {
-                String command = (String) config.get("command");
-                if (command == null || !ALLOWED_MCP_COMMANDS.contains(command.toLowerCase())) {
-                    throw new SecurityException("Unapproved MCP command: " + command);
-                }
-                List<String> args = (List<String>) config.get("args");
-                Map<String, String> env = (Map<String, String>) config.get("env");
-                
-                McpClient client = new McpClient(new com.fasterxml.jackson.databind.ObjectMapper(), command, args, env);
-                return client.initialize()
-                        .then(client.listTools())
-                        .map(tools -> new McpContainer(client, tools))
-                        .onErrorResume(e -> {
-                            log.error("Failed to initialize MCP client", e);
-                            client.close();
-                            return Mono.just(new McpContainer(null, new ArrayList<>()));
-                        });
-            }
-            return Mono.just(new McpContainer(null, new ArrayList<>()));
-        } catch (Exception e) {
-            log.error("Failed to parse MCP config", e);
-            return Mono.just(new McpContainer(null, new ArrayList<>()));
-        }
+        Set<String> selected = Set.copyOf(option.getAllowedTools());
+        return mcpService.connect(option.getMcpConfig())
+                .map(session -> new McpContainer(
+                        session.client(),
+                        session.tools().stream()
+                                .filter(tool -> selected.contains(tool.get("name")))
+                                .toList()))
+                .onErrorReturn(new McpContainer(null, new ArrayList<>()));
     }
 ```
-*   `ALLOWED_MCP_COMMANDS`: Command whitelist limiting commands to node, npx, python, python3. **Crucial Security Guardrail** to prevent RCE from malicious configs.
+*   The command whitelist limits the first executable name to node/npx/python/python3, but it is only a guardrail and does not prevent arbitrary package/script behavior. Current parsing/lifecycle lives in `McpService`.
 *   `config.get("transport")`: Scans config maps. Enforces `stdio` communication.
 *   `client.initialize()`: Launches the child process.
 *   `client.listTools()`: Performs the `tools/list` handshake.
@@ -286,7 +343,11 @@ public class AiChatService {
 *   Translates native MCP JSON-schemas into format expected by the selected LLM provider using `McpToolMapper`.
 
 ```java
-        return llmApi.streamChat(messages, systemPrompt, model, temperature, tools)
+        return tokenQuotaService
+                .reserve(projectSession, option, messages, systemPrompt, tools)
+                .flatMapMany(reservation -> llmApi.streamChat(
+                                messages, systemPrompt, model, temperature, tools,
+                                reservation.reservedOutputTokens())
                 .collectList()
                 .flatMapMany(chunks -> {
                     StringBuilder fullResponse = new StringBuilder();
@@ -301,7 +362,8 @@ public class AiChatService {
                         }
                     }
 ```
-*   `streamChat(...)`: Begins streaming response.
+*   `reserve(...)`: Atomically checks cumulative input/output use and reserves the remaining output budget before provider I/O.
+*   `streamChat(...)`: Begins streaming with the Redis-reserved runtime output maximum.
 *   `collectList()`: Blocks internal reactive buffer until stream completes, allowing us to inspect if a tool call was issued.
 *   `toolCall`: Resolves if the model requested tool execution.
 
@@ -370,14 +432,14 @@ public class AiChatService {
 *   If no tool call is requested, saves the history to MongoDB and streams the accumulated text chunks back to the candidate.
 
 ```java
-    private Mono<String> fetchAndParseSkillZip(String skillS3Key) {
-        if (skillS3Key == null || skillS3Key.isEmpty()) {
+    private Mono<String> fetchAndParseSkillZip(String skillArchiveKey) {
+        if (skillArchiveKey == null || skillArchiveKey.isEmpty()) {
             return Mono.just("");
         }
         return Mono.fromCallable(() -> {
             StringBuilder rules = new StringBuilder();
-            try (java.io.InputStream s3Stream = localStorageService.getFileStream(skillS3Key);
-                 java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(s3Stream)) {
+            try (java.io.InputStream r2Stream = r2StorageService.getFileStream(skillArchiveKey);
+                 java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(r2Stream)) {
                 
                 java.util.zip.ZipEntry zipEntry;
                 while ((zipEntry = zis.getNextEntry()) != null) {
@@ -395,7 +457,7 @@ public class AiChatService {
     }
 ```
 *   `fetchAndParseSkillZip(...)`: Parses the custom skills package.
-*   `localStorageService.getFileStream(skillS3Key)`: Streams the ZIP archive from storage.
+*   `r2StorageService.getFileStream(skillArchiveKey)`: Streams the ZIP archive from Cloudflare R2.
 *   `ZipInputStream`: Iterates through the files, extracting contents of `.md`, `.mdc`, and `.txt` files to append them to the system prompt context.
 *   `subscribeOn(Schedulers.boundedElastic())`: Runs blocking file operations on a thread pool to avoid blocking the main Event Loop.
 
@@ -403,7 +465,7 @@ public class AiChatService {
 
 ## 3. `CodeIndexingService.java`
 
-Handles chunking code files, generating vector embeddings via OpenAI, and storing them in Redis.
+Handles chunking safe project code files, generating vector embeddings through OpenRouter with `nvidia/nemotron-3-embed-1b:free`, storing them in MongoDB, and querying them through project-filtered Atlas Vector Search.
 
 ```java
 @Service
@@ -412,32 +474,30 @@ Handles chunking code files, generating vector embeddings via OpenAI, and storin
 public class CodeIndexingService {
     private static final int CHUNK_SIZE_CHARS = 2048;
     private static final int TOP_K_CHUNKS = 5;
+    private static final int CONTEXT_CHUNKS_EACH_SIDE = 5;
     
-    private final ReactiveRedisTemplate<String, Object> redisTemplate;
     private final ProjectRepository projectRepository;
     private final ProjectSessionRepository projectSessionRepository;
-    private final LocalStorageService localStorageService;
-    private final ObjectMapper objectMapper;
+    private final R2StorageService r2StorageService;
+    private final ReactiveMongoTemplate mongoTemplate;
+    private final MongoVectorIndexService mongoVectorIndexService;
 
-    @Value("${ai.openai.api-key:}")
-    private String openAiApiKey;
+    @Value("${ai.openrouter.embedding-api-key:}")
+    private String openRouterEmbeddingApiKey;
+
+    @Value("${ai.openrouter.embedding-model:nvidia/nemotron-3-embed-1b:free}")
+    private String embeddingModel;
 ```
 *   `CHUNK_SIZE_CHARS = 2048`: Split files into 2048-character blocks.
-*   `TOP_K_CHUNKS = 5`: Return the top 5 most similar chunks during semantic search.
-*   `redisTemplate`: Reactive template used for fast n-dimensional key storage.
-*   `openAiApiKey`: System fallback key for vectorizing content.
+*   `TOP_K_CHUNKS = 5`: Select the top 5 semantic hits.
+*   `CONTEXT_CHUNKS_EACH_SIDE = 5`: Expand every hit with up to five chunks before and after it from the same file.
+*   `mongoTemplate`: Persists `ProjectEmbedding` documents and executes `$vectorSearch`.
+*   `mongoVectorIndexService`: Creates/updates the shared Atlas vector index and waits until it is queryable.
+*   `openRouterEmbeddingApiKey`: System-only OpenRouter credential for vectorizing indexed content and retrieval queries. It is not a recruiter chat key.
+*   `embeddingModel`: The single model used for both stored chunks and query vectors.
 
 ```java
     public Mono<Void> indexProject(String projectId) {
-        if (openAiApiKey == null || openAiApiKey.isEmpty()) {
-            log.warn("OpenAI API Key is not set, skipping indexing for project {}", projectId);
-            return projectRepository.findById(projectId)
-                    .flatMap(project -> {
-                        project.setIndexingStatus("FAILED");
-                        return projectRepository.save(project);
-                    }).then();
-        }
-
         return projectRepository.findById(projectId)
                 .flatMap(project -> {
                     project.setIndexingStatus("IN_PROGRESS");
@@ -445,6 +505,7 @@ public class CodeIndexingService {
                             .doOnSuccess(saved -> {
                                 Mono.defer(() -> performIndexing(saved))
                                     .subscribeOn(Schedulers.boundedElastic())
+                                    .onErrorResume(error -> markIndexingFailed(saved, error))
                                     .subscribe(
                                         success -> log.info("Background indexing completed for project {}", projectId),
                                         error -> log.error("Background indexing failed for project {}", projectId, error)
@@ -456,81 +517,73 @@ public class CodeIndexingService {
 ```
 *   `indexProject(...)`: Entry point for project indexing.
 *   `setIndexingStatus("IN_PROGRESS")`: Marks the project state in MongoDB.
-*   `doOnSuccess(...)`: Kicks off the indexing process asynchronously in a non-blocking thread (`Schedulers.boundedElastic()`), returning immediately to the caller.
+*   `doOnSuccess(...)`: Kicks off the indexing process asynchronously on bounded elastic and returns immediately. Outer failures are also persisted as `FAILED`.
 
 ```java
     private Mono<Void> performIndexing(Project project) {
         String projectId = project.getId();
-        String s3Key = project.getProjectS3Key();
-        
-        if (s3Key == null || s3Key.isEmpty()) {
-            project.setIndexingStatus("COMPLETED");
-            return projectRepository.save(project).then();
-        }
+        String s3Key = project.getProjectArchiveKey();
 
-        List<String> files = localStorageService.getZipFileTree(s3Key);
-        if (files.isEmpty()) {
-            project.setIndexingStatus("COMPLETED");
-            return projectRepository.save(project).then();
-        }
+        return clearProjectIndex(projectId)
+                .then(Mono.defer(() -> {
+                    // Missing archive/key and an empty safe-file list fail here.
+                    return r2StorageService.getZipFileTree(s3Key)
+                            .map(files -> files.stream()
+                                    .filter(CodeIndexingService::isSafeForAiContext)
+                                    .toList())
+                            .flatMapMany(Flux::fromIterable)
+                            .flatMap(filePath -> r2StorageService
+                                    .getZipFileContent(s3Key, filePath)
+                                    .filter(content -> !content.isBlank())
+                                    .flatMapMany(content -> indexFile(
+                                            openRouterEmbeddingApiKey,
+                                            projectId,
+                                            ProjectFile.builder()
+                                                    .path(filePath)
+                                                    .content(content)
+                                                    .isDirectory(false)
+                                                    .build())), 4)
+                            .reduce(0L, Long::sum)
+                            .flatMap(count -> count > 0
+                                    ? markIndexingCompleted(project, count)
+                                    : Mono.error(new IllegalStateException(
+                                            "No usable semantic chunks were created.")));
+                }))
+                .onErrorResume(error -> markIndexingFailed(project, error));
 ```
 *   `performIndexing(...)`: Core indexing routine.
-*   `getZipFileTree(s3Key)`: Reads file listings from the project's S3 zip archive.
+*   `clearProjectIndex(...)`: Deletes every `project_embeddings` document with the project ID before rebuilding.
+*   Only safe file paths are read; dotenv, credential, certificate/private-key, dependency, and editor metadata are excluded.
+*   No archive, empty/sensitive-only input, a missing system embedding key, provider/storage failure, zero persisted vectors, or an unavailable Atlas Vector Search index transitions to `FAILED`. Partial Mongo documents are deleted and `COMPLETED` stores the positive chunk count only after the vector index is queryable.
 
-```java
-        return Flux.fromIterable(files)
-                .flatMap(filePath -> {
-                    String content = localStorageService.getZipFileContent(s3Key, filePath);
-                    if (content == null || content.trim().isEmpty()) {
-                        return Mono.empty();
-                    }
-                    ProjectFile file = ProjectFile.builder().path(filePath).content(content).isDirectory(false).build();
-                    return indexFile(openAiApiKey, projectId, file);
-                }, 4)
-                .then(Mono.defer(() -> {
-                    project.setIndexingStatus("COMPLETED");
-                    return projectRepository.save(project).then();
-                }))
-                .onErrorResume(e -> {
-                    log.error("Indexing error for project {}: {}", projectId, e.getMessage());
-                    project.setIndexingStatus("FAILED");
-                    return projectRepository.save(project).then();
-                });
-    }
-```
-*   `flatMap(..., 4)`: Iterates through files with a concurrency limit of 4 to prevent API rate limiting.
+*   `flatMap(..., 4)`: Reads and indexes files with a concurrency limit of 4 to avoid blocking the event loop or overloading the embedding provider.
 *   `indexFile(...)`: Splits each file into chunks and writes embeddings.
 *   Updates status to `COMPLETED` on success or `FAILED` on error.
 
 ```java
-    private Flux<Void> indexFile(String apiKey, String projectId, ProjectFile file) {
+    private Flux<Long> indexFile(String projectId, ProjectFile file) {
         List<String> chunks = chunkContent(file.getContent());
         return Flux.range(0, chunks.size())
                 .flatMap(i -> {
                     String chunk = chunks.get(i);
-                    return getEmbedding(apiKey, chunk)
+                    return getEmbedding(chunk)
                             .flatMap(embedding -> {
-                                CodeChunk codeChunk = CodeChunk.builder()
+                                ProjectEmbedding stored = ProjectEmbedding.builder()
+                                        .projectId(projectId)
+                                        .fileName(fileName(file.getPath()))
                                         .filePath(file.getPath())
                                         .chunkIndex(i)
                                         .content(chunk)
-                                        .embedding(embedding)
+                                        .embeddingModel(embeddingModel)
+                                        .fileEmbedding(embedding)
                                         .build();
-                                String key = "embedding:" + projectId + ":" + file.getPath() + ":" + i;
-                                try {
-                                    String json = objectMapper.writeValueAsString(codeChunk);
-                                    return redisTemplate.opsForValue()
-                                            .set(key, json, Duration.ofDays(30))
-                                            .then();
-                                } catch (Exception e) {
-                                    return Mono.error(e);
-                                }
+                                return mongoTemplate.insert(stored).thenReturn(1L);
                             });
                 }, 2);
     }
 ```
 *   `indexFile(...)`: Chunks file content and generates embeddings.
-*   `redisTemplate.opsForValue().set(..., Duration.ofDays(30))`: Saves serialized JSON vectors to Redis with a **30-day TTL**, ensuring they persist throughout the candidate's interview window.
+*   Each chunk becomes one durable `project_embeddings` document containing the project ID, file name/path, chunk number, source content, model ID, and `fileEmbedding` vector.
 
 ```java
     private List<String> chunkContent(String content) {
@@ -547,18 +600,20 @@ public class CodeIndexingService {
 *   `chunkContent(...)`: Implements sliding character boundaries of 2048 characters to segment files.
 
 ```java
-    private Mono<List<Double>> getEmbedding(String apiKey, String text) {
+    private Mono<List<Double>> getEmbedding(String text) {
         WebClient client = WebClient.builder()
-                .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
+                .defaultHeader(HttpHeaders.AUTHORIZATION,
+                        "Bearer " + openRouterEmbeddingApiKey)
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
 
         Map<String, Object> body = new HashMap<>();
-        body.put("model", "text-embedding-3-small");
+        body.put("model", "nvidia/nemotron-3-embed-1b:free");
         body.put("input", text);
+        body.put("encoding_format", "float");
 
         return client.post()
-                .uri("https://api.openai.com/v1/embeddings")
+                .uri("https://openrouter.ai/api/v1/embeddings")
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(Map.class)
@@ -568,58 +623,41 @@ public class CodeIndexingService {
                 });
     }
 ```
-*   `getEmbedding(...)`: Generates vector embeddings for a given block of text using OpenAI's `text-embedding-3-small` model.
+*   `getEmbedding(...)`: Generates float vector embeddings through OpenRouter using `nvidia/nemotron-3-embed-1b:free`.
 
 ```java
-    public Mono<List<CodeChunk>> findRelevantChunks(String projectId, String query) {
-        return projectSessionRepository.findById(projectId)
+    public Mono<List<CodeChunk>> findRelevantChunks(
+            String projectSessionId,
+            String query) {
+        return projectSessionRepository.findById(projectSessionId)
                 .flatMap(session -> {
-                    String apiKey = session.getLlmOptions() != null && !session.getLlmOptions().isEmpty() ? session.getLlmOptions().get(0).getApiKey() : openAiApiKey;
-                    if (apiKey == null || apiKey.isEmpty()) {
+                    if (openRouterEmbeddingApiKey == null
+                            || openRouterEmbeddingApiKey.isBlank()) {
                         return Mono.just(List.<CodeChunk>of());
                     }
-                    return getEmbedding(apiKey, query)
-                .flatMap(queryEmbedding -> {
-                    if (queryEmbedding.isEmpty()) return Mono.just(List.<CodeChunk>of());
-                    String pattern = "embedding:" + session.getProjectId() + ":*";
-                    return redisTemplate.keys(pattern)
-                            .flatMap(key -> redisTemplate.opsForValue().get(key))
-                            .flatMap(obj -> {
-                                try {
-                                    return Mono.just(objectMapper.readValue((String) obj, CodeChunk.class));
-                                } catch (Exception e) {
-                                    return Mono.empty();
-                                }
-                            })
-                            .collectList()
-                            .map(chunks -> {
-                                chunks.sort((a, b) -> {
-                                    double simA = cosineSimilarity(queryEmbedding, a.getEmbedding());
-                                    double simB = cosineSimilarity(queryEmbedding, b.getEmbedding());
-                                    return Double.compare(simB, simA);
-                                });
-                                return chunks.subList(0, Math.min(TOP_K_CHUNKS, chunks.size()));
+                    return getEmbedding(query)
+                            .flatMap(queryEmbedding -> {
+                                Aggregation aggregation = Aggregation.newAggregation(
+                                        Aggregation.stage(buildVectorSearchStage(
+                                                embeddingIndexName,
+                                                session.getProjectId(),
+                                                embeddingModel,
+                                                queryEmbedding)));
+                                return mongoTemplate.aggregate(
+                                                aggregation,
+                                                ProjectEmbedding.COLLECTION,
+                                                ProjectEmbedding.class)
+                                        .take(TOP_K_CHUNKS)
+                                        .collectList()
+                                        .flatMap(hits -> expandContextWindows(
+                                                session.getProjectId(),
+                                                hits));
                             });
                 });
-        });
     }
 ```
 *   `findRelevantChunks(...)`: Retrieval stage of RAG.
-*   Retrieves the project's configured API key, falls back to the system key if unavailable, generates a query vector, pulls matching keys from Redis, calculates cosine similarity, sorts results descending, and returns the top 5 matches.
-
-```java
-    private double cosineSimilarity(List<Double> a, List<Double> b) {
-        double dot = 0, normA = 0, normB = 0;
-        for (int i = 0; i < a.size(); i++) {
-            dot += a.get(i) * b.get(i);
-            normA += a.get(i) * a.get(i);
-            normB += b.get(i) * b.get(i);
-        }
-        return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-    }
-}
-```
-*   Calculates the cosine similarity metric between two vectors.
+*   Uses only the system OpenRouter embedding key and the same Nemotron model used while indexing; it never forwards any recruiter-configured chat credential. `$vectorSearch` performs cosine similarity in MongoDB and pre-filters on both `projectId` and `embeddingModel`, so vectors belonging to another project or an old model are never candidates. Each of the five highest-ranked hits is expanded to the same file's `[chunkIndex - 5, chunkIndex + 5]` range, clamped at zero. The neighbor query repeats the project/model scope, and overlapping ranges are deduplicated before the ordered source context reaches the candidate LLM.
 
 ---
 
@@ -629,10 +667,20 @@ Retrieves lists of available chat models directly from provider APIs.
 
 ```java
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class LlmModelFetchService {
-    private final WebClient webClient = WebClient.builder().build();
+    private static final int MAX_MODEL_CATALOG_BYTES = 8 * 1024 * 1024;
+    private final WebClient webClient;
+
+    public LlmModelFetchService(WebClient.Builder webClientBuilder) {
+        ExchangeStrategies strategies = ExchangeStrategies.builder()
+                .codecs(codecs -> codecs.defaultCodecs()
+                        .maxInMemorySize(MAX_MODEL_CATALOG_BYTES))
+                .build();
+        this.webClient = webClientBuilder.clone()
+                .exchangeStrategies(strategies)
+                .build();
+    }
 
     public Mono<List<LlmModelDto>> fetchModels(String provider, String apiKey, String endpoint) {
         if (apiKey == null || apiKey.trim().isEmpty()) {
@@ -641,6 +689,7 @@ public class LlmModelFetchService {
 
         return switch (provider.toLowerCase()) {
             case "openai" -> fetchOpenAiModels(apiKey, endpoint);
+            case "openrouter" -> fetchOpenRouterModels(apiKey);
             case "anthropic" -> fetchAnthropicModels(apiKey);
             case "google", "gemini" -> fetchGeminiModels(apiKey);
             default -> Mono.error(new IllegalArgumentException("Unsupported provider: " + provider));
@@ -648,6 +697,25 @@ public class LlmModelFetchService {
     }
 ```
 *   `fetchModels(...)`: Routes requests to the appropriate provider client based on the provider parameter.
+
+```java
+    private Mono<List<LlmModelDto>> fetchOpenRouterModels(String apiKey) {
+        return webClient.get()
+                .uri("https://openrouter.ai/api/v1/models?output_modalities=text")
+                .header("Authorization", "Bearer " + apiKey)
+                .header("X-OpenRouter-Title", "Mutex")
+                .exchangeToMono(response -> {
+                    if (response.statusCode().is2xxSuccessful()) {
+                        return response.bodyToMono(Map.class);
+                    }
+                    int status = response.statusCode().value();
+                    return response.releaseBody()
+                            .then(Mono.error(openRouterStatusException(status)));
+                })
+                .map(this::parseOpenRouterModels);
+    }
+```
+*   `fetchOpenRouterModels(...)`: Fetches the official text-model catalog. Parsing ignores malformed entries, sorts IDs, and derives a usable completion/context limit. The production chain retries one transient `WebClientRequestException`, then maps exhausted transport/decoding failures to a safe HTTP 502 `ApiException`.
 
 ```java
     private Mono<List<LlmModelDto>> fetchOpenAiModels(String apiKey, String endpoint) {
@@ -672,7 +740,7 @@ public class LlmModelFetchService {
                 });
     }
 ```
-*   `fetchOpenAiModels(...)`: Requests models from the OpenAI endpoint, filtering for chat-specific identifiers (`gpt`, `o1`, `o3`) and defaulting their max token slider context to 128k (131072).
+*   `fetchOpenAiModels(...)`: Requests models from the OpenAI endpoint, filters chat identifiers (`gpt`, `o1`, `o3`), and supplies separate conservative input/output metadata because that endpoint does not publish limits.
 
 ```java
     private Mono<List<LlmModelDto>> fetchAnthropicModels(String apiKey) {
@@ -713,11 +781,14 @@ public class LlmModelFetchService {
                             })
                             .map(m -> {
                                 String id = ((String) m.get("name")).replace("models/", "");
-                                int maxTokens = 131072;
+                                int outputTokenLimit = 131072;
                                 if (m.containsKey("outputTokenLimit")) {
-                                    maxTokens = (Integer) m.get("outputTokenLimit");
+                                    outputTokenLimit = (Integer) m.get("outputTokenLimit");
                                 }
-                                return new LlmModelDto(id, maxTokens);
+                                return new LlmModelDto(
+                                        id,
+                                        131072,
+                                        outputTokenLimit);
                             })
                             .sorted((a, b) -> a.getId().compareTo(b.getId()))
                             .collect(Collectors.toList());
@@ -738,7 +809,7 @@ public class LlmModelFetchService {
 ### `LlmApi.java`
 ```java
 public interface LlmApi {
-    Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools);
+    Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools, Integer maxOutputTokens);
 }
 ```
 *   Defines the unified chat streaming interface implemented by all LLM API providers.
@@ -751,15 +822,20 @@ public class LlmApiFactory {
         if (option == null || option.getProvider() == null || option.getApiKey() == null || option.getApiKey().isEmpty()) {
             throw new IllegalArgumentException("API key not configured for this LLM");
         }
-        return switch (option.getProvider().toUpperCase()) {
-            case "GEMINI" -> new GeminiApi(option.getApiKey(), webClientBuilder);
-            case "CLAUDE" -> new ClaudeApi(option.getApiKey(), webClientBuilder);
+        return switch (option.getProvider().trim().toUpperCase()) {
+            case "OPENROUTER" -> new OpenRouterApi(option.getApiKey(), webClientBuilder);
+            case "GEMINI", "GOOGLE" -> new GeminiApi(option.getApiKey(), webClientBuilder);
+            case "CLAUDE", "ANTHROPIC" -> new ClaudeApi(option.getApiKey(), webClientBuilder);
             default -> new OpenAiApi(option.getApiKey(), webClientBuilder);
         };
     }
 }
 ```
 *   Dynamically instantiates provider clients based on the config.
+
+### `OpenRouterApi.java`
+
+`OpenRouterApi` is a named OpenAI-compatible adapter. It fixes the base URL to `https://openrouter.ai/api/v1`, adds the optional OpenRouter application-title header, and inherits the existing OpenAI-format SSE/tool-call behavior. Because it extends `OpenAiApi`, the agent loop maps MCP tools to the OpenAI tool schema for OpenRouter requests.
 
 ### `LlmMessageChunk.java`
 ```java
@@ -819,7 +895,7 @@ public class OpenAiApi implements LlmApi {
 ```java
     @Override
     @SuppressWarnings("unchecked")
-    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools, Integer maxOutputTokens) {
         List<Map<String, Object>> finalMessages = new ArrayList<>();
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
             finalMessages.add(Map.of("role", "system", "content", systemPrompt));
@@ -835,7 +911,8 @@ public class OpenAiApi implements LlmApi {
         requestBody.put("model", model);
         requestBody.put("messages", finalMessages);
         requestBody.put("stream", true);
-        requestBody.put("max_tokens", 2048);
+        requestBody.put("max_tokens", maxOutputTokens);
+        requestBody.put("stream_options", Map.of("include_usage", true));
         if (temperature != null) {
             requestBody.put("temperature", temperature);
         }
@@ -860,20 +937,18 @@ public class OpenAiApi implements LlmApi {
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToFlux(String.class)
-                .filter(line -> line.startsWith("data: ") && !line.equals("data: [DONE]"))
+                .mapNotNull(LlmSsePayload::extract)
 ```
 * `post().uri("/chat/completions")`: Dispatches POST request.
 * `bodyToFlux(String.class)`: Receives streaming chunk strings.
-* `filter(...)`: Filters standard Server-Sent Events headers, ignoring stream end token `[DONE]`.
+* `LlmSsePayload.extract(...)`: Accepts an original SSE frame or WebClient-decoded event data, and ignores `[DONE]`/metadata-only events.
 
 ```java
-                .mapNotNull(line -> {
+                .mapNotNull(json -> {
                     try {
-                        String json = line.substring(6);
                         Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
                         List<Map<String, Object>> choices = (List<Map<String, Object>>) response.get("choices");
 ```
-* `line.substring(6)`: Strips `data: ` prefix to isolate the raw JSON.
 * `readValue(json, Map.class)`: Instantiates a map of properties from the raw line.
 * `choices`: Extracts list of output completions.
 
@@ -994,12 +1069,12 @@ public class ClaudeApi implements LlmApi {
 ```java
     @Override
     @SuppressWarnings("unchecked")
-    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools, Integer maxOutputTokens) {
         Map<String, Object> requestBody = new HashMap<>();
         requestBody.put("model", model != null ? model : "claude-3-5-sonnet-20241022");
         requestBody.put("messages", messages);
         requestBody.put("stream", true);
-        requestBody.put("max_tokens", 2048);
+        requestBody.put("max_tokens", maxOutputTokens);
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
             requestBody.put("system", systemPrompt);
         }
@@ -1027,15 +1102,14 @@ public class ClaudeApi implements LlmApi {
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToFlux(String.class)
-                .filter(line -> line.startsWith("data: "))
+                .mapNotNull(LlmSsePayload::extract)
 ```
 * `post().uri("/messages")`: Dispatches POST request.
-* `filter(...)`: Filters standard Server-Sent Events headers.
+* `LlmSsePayload.extract(...)`: Normalizes raw and already-decoded Anthropic SSE data.
 
 ```java
-                .mapNotNull(line -> {
+                .mapNotNull(json -> {
                     try {
-                        String json = line.substring(6);
                         Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
                         String type = (String) response.get("type");
                         LlmMessageChunk chunk = new LlmMessageChunk();
@@ -1143,7 +1217,7 @@ public class GeminiApi implements LlmApi {
 ```java
     @Override
     @SuppressWarnings("unchecked")
-    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools, Integer maxOutputTokens) {
         Map<String, Object> requestBody = new HashMap<>();
 
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
@@ -1198,15 +1272,14 @@ public class GeminiApi implements LlmApi {
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToFlux(String.class)
-                .filter(line -> line.startsWith("data: "))
+                .mapNotNull(LlmSsePayload::extract)
 ```
 * `post().uri(uri)`: Submits POST request.
-* `filter(...)`: Filters standard Server-Sent Events headers.
+* `LlmSsePayload.extract(...)`: Normalizes raw and already-decoded Gemini SSE data.
 
 ```java
-                .mapNotNull(line -> {
+                .mapNotNull(json -> {
                     try {
-                        String json = line.substring(6);
                         Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
                         List<Map<String, Object>> candidates = (List<Map<String, Object>>) response.get("candidates");
 ```
@@ -1398,11 +1471,10 @@ public class McpClient implements AutoCloseable {
         params.put("clientInfo", Map.of("name", "mutex-backend", "version", "1.0.0"));
 
         return sendRequest("initialize", params)
-                .flatMap(res -> sendRequest("notifications/initialized", null))
-                .then();
+                .then(sendNotification("notifications/initialized", null));
     }
 ```
-* `sendInitializeRequest()`: Performs MCP handshake by sending `initialize` and `notifications/initialized` requests.
+* `sendInitializeRequest()`: Performs the MCP handshake. `initialize` is a request with an ID; `notifications/initialized` is correctly emitted as a notification without waiting for a response.
 
 ```java
     public Mono<List<Map<String, Object>>> listTools() {
@@ -1533,9 +1605,17 @@ public class McpToolMapper {
 
 ## 6. Models and DTOs
 
-*   **`ChatSession.java`**: MongoDB entity. Fields: `id`, `projectId`, `userId`, `createdAt`, `updatedAt`, `messages` (List of `ChatMessage`).
+*   **`ChatSession.java`**: MongoDB entity. Fields: `id`, `projectSessionId`, `candidateEmail`, `title`, `llmOptionId`, `createdAt`, `updatedAt`, and `messages` (List of `ChatMessage`).
 *   **`ChatMessage.java`**: Represents a single message bubble. Fields: `role` (system/user/assistant/tool), `content`, `toolCallId`, `name`, `timestamp`.
-*   **`CodeChunk.java`**: Redis RAG representation. Fields: `filePath`, `chunkIndex`, `content`, `embedding` (`List<Double>`).
+*   **`ProjectEmbedding.java`**: Durable MongoDB entity stored in `project_embeddings`. Fields: `projectId`, `fileName`, `filePath`, `chunkIndex`, `content`, `embeddingModel`, `fileEmbedding`, and `createdAt`. Normal compound indexes support project cleanup/readiness, while `project_embedding_vector_index` performs project-filtered semantic retrieval.
+*   **`CodeChunk.java`**: Internal prompt-context projection produced from a `ProjectEmbedding`; it is not persisted.
 *   **`ChatRequest.java`**: Fields: `message` (required), `currentFilePath`, `llmOptionId` (required selection ID).
 *   **`FetchModelsRequest.java`**: Request DTO to query models. Fields: `provider`, `apiKey`, `endpoint`.
-*   **`LlmModelDto.java`**: Response containing model details. Fields: `id`, `maxContextTokens`.
+*   **`LlmModelDto.java`**: Response containing model details. Fields: `id`, `inputTokenLimit`, `outputTokenLimit`.
+## Chat pagination
+
+AI thread directories use Mongo-backed `PageResponse<ChatSessionSummary>`.
+Thread detail/history returns a `ChatSessionPage` whose nested message page is
+newest-page first but chronologically ordered inside the page for display.
+Candidates request older pages explicitly. Persisted session messages remain
+hard-bounded by the AI context retention limit.

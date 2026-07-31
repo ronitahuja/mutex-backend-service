@@ -1,5 +1,6 @@
 package com.mutex.ai.service.llm;
 
+import com.mutex.common.exception.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -29,56 +30,72 @@ public class GeminiApi implements LlmApi {
 
     @Override
     @SuppressWarnings("unchecked")
-    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+    public Flux<LlmMessageChunk> streamChat(
+            List<Map<String, Object>> messages,
+            String systemPrompt,
+            String model,
+            Double temperature,
+            List<Map<String, Object>> tools,
+            Integer maxOutputTokens) {
         Map<String, Object> requestBody = new HashMap<>();
 
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
             Map<String, Object> systemInstruction = new HashMap<>();
             Map<String, Object> parts = new HashMap<>();
             parts.put("text", systemPrompt);
-            systemInstruction.put("parts", parts);
+            systemInstruction.put("parts", List.of(parts));
             requestBody.put("systemInstruction", systemInstruction);
         }
 
         List<Map<String, Object>> geminiMessages = new ArrayList<>();
         for (Map<String, Object> msg : messages) {
-            Map<String, Object> parts = new HashMap<>();
-            // TODO: handle tool responses here? Currently we only handle string text messages in mapping
+            List<Map<String, Object>> parts = new ArrayList<>();
             if (msg.containsKey("content")) {
-                parts.put("text", msg.get("content"));
+                parts.add(Map.of("text", msg.get("content")));
+            }
+            if (msg.get("geminiFunctionCall") instanceof Map<?, ?> functionCall) {
+                parts.add(Map.of("functionCall", functionCall));
+            }
+            if (msg.get("geminiFunctionResponse") instanceof Map<?, ?> functionResponse) {
+                parts.add(Map.of("functionResponse", functionResponse));
+            }
+            if (parts.isEmpty()) {
+                continue;
             }
             Map<String, Object> geminiMsg = new HashMap<>();
-            // map role user -> user, assistant -> model
             String role = "user".equals(msg.get("role")) ? "user" : "model";
             geminiMsg.put("role", role);
-            geminiMsg.put("parts", List.of(parts));
+            geminiMsg.put("parts", parts);
             geminiMessages.add(geminiMsg);
         }
         requestBody.put("contents", geminiMessages);
 
+        Map<String, Object> generationConfig = new HashMap<>();
+        generationConfig.put("maxOutputTokens", maxOutputTokens);
         if (temperature != null) {
-            Map<String, Object> generationConfig = new HashMap<>();
             generationConfig.put("temperature", temperature);
-            requestBody.put("generationConfig", generationConfig);
         }
+        requestBody.put("generationConfig", generationConfig);
 
         if (tools != null && !tools.isEmpty()) {
             requestBody.put("tools", tools);
         }
 
         String finalModel = model != null ? model : "gemini-1.5-pro-latest";
-        String uri = "/models/" + finalModel + ":streamGenerateContent?key=" + apiKey;
+        String uri = "/models/" + finalModel
+                + ":streamGenerateContent?alt=sse&key=" + apiKey;
 
         return webClient.post()
                 .uri(uri)
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToFlux(String.class)
-                .filter(line -> line.startsWith("data: "))
-                .mapNotNull(line -> {
+                .mapNotNull(LlmSsePayload::extract)
+                .mapNotNull(json -> {
                     try {
-                        String json = line.substring(6);
                         Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+                        Map<String, Object> usage =
+                                (Map<String, Object>) response.get("usageMetadata");
                         List<Map<String, Object>> candidates = (List<Map<String, Object>>) response.get("candidates");
                         if (candidates != null && !candidates.isEmpty()) {
                             Map<String, Object> content = (Map<String, Object>) candidates.get(0).get("content");
@@ -88,6 +105,7 @@ public class GeminiApi implements LlmApi {
                                     Map<String, Object> part = parts.get(0);
                                     
                                     LlmMessageChunk chunk = new LlmMessageChunk();
+                                    applyUsage(chunk, usage);
                                     
                                     if (part.containsKey("text")) {
                                         chunk.setContent((String) part.get("text"));
@@ -102,16 +120,40 @@ public class GeminiApi implements LlmApi {
                                 }
                             }
                         }
+                        if (usage != null) {
+                            LlmMessageChunk usageChunk = new LlmMessageChunk();
+                            applyUsage(usageChunk, usage);
+                            return usageChunk;
+                        }
                         return null;
                     } catch (Exception e) {
+                        log.warn(
+                                "Ignoring malformed Gemini stream event: {}",
+                                e.getClass().getSimpleName());
                         return null;
                     }
                 })
                 .onErrorResume(e -> {
-                    log.error("Error streaming Gemini response: {}", e.getMessage());
-                    LlmMessageChunk errChunk = new LlmMessageChunk();
-                    errChunk.setContent("Error getting AI response: " + e.getMessage());
-                    return Flux.just(errChunk);
+                    log.warn(
+                            "Gemini streaming request failed: {}",
+                            e.getClass().getSimpleName());
+                    return Flux.error(new ApiException(
+                            "The AI provider request failed.",
+                            org.springframework.http.HttpStatus.BAD_GATEWAY));
                 });
+    }
+
+    private void applyUsage(
+            LlmMessageChunk chunk,
+            Map<String, Object> usage) {
+        if (usage == null) {
+            return;
+        }
+        chunk.setInputTokens(numberValue(usage.get("promptTokenCount")));
+        chunk.setOutputTokens(numberValue(usage.get("candidatesTokenCount")));
+    }
+
+    private Integer numberValue(Object value) {
+        return value instanceof Number number ? number.intValue() : null;
     }
 }

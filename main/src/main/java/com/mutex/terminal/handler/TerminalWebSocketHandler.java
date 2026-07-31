@@ -3,19 +3,26 @@ package com.mutex.terminal.handler;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.model.Frame;
-import com.mutex.auth.repository.PracticeUserRepository;
-import com.mutex.auth.repository.RecruiterUserRepository;
-import com.mutex.project.repository.ProjectRepository;
-import com.mutex.project.repository.ProjectSessionRepository;
+import com.mutex.auth.service.JwtService;
+import com.mutex.common.exception.ApiException;
+import com.mutex.project.service.ProjectSessionService;
+import com.mutex.tenant.service.TenantAccessService;
+import com.mutex.tenant.service.TenantRequestResolver;
+import com.mutex.terminal.dto.CommandApprovalRequest;
 import com.mutex.terminal.model.TerminalSession;
-import com.mutex.terminal.repository.TerminalSessionRepository;
 import com.mutex.terminal.service.DockerTerminalService;
+import com.mutex.terminal.service.ProjectImageService;
+import com.mutex.terminal.service.TerminalCommandPolicy;
+import io.jsonwebtoken.Claims;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
+import org.springframework.web.reactive.socket.CloseStatus;
 import org.springframework.web.reactive.socket.WebSocketHandler;
 import org.springframework.web.reactive.socket.WebSocketMessage;
 import org.springframework.web.reactive.socket.WebSocketSession;
+import org.springframework.web.util.UriComponentsBuilder;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -25,6 +32,8 @@ import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,34 +42,35 @@ import java.util.concurrent.ConcurrentHashMap;
 @RequiredArgsConstructor
 @Slf4j
 public class TerminalWebSocketHandler implements WebSocketHandler {
+    static final CloseStatus SESSION_EXPIRED =
+            new CloseStatus(4001, "Interview time expired");
+    static final CloseStatus SESSION_FORBIDDEN =
+            new CloseStatus(4003, "Terminal access denied");
+    static final CloseStatus SESSION_NOT_FOUND =
+            new CloseStatus(4004, "Terminal session not found");
+    static final CloseStatus TENANT_INACTIVE =
+            new CloseStatus(
+                    4008,
+                    TenantAccessService.INACTIVE_MESSAGE);
+
     private final DockerTerminalService dockerTerminalService;
-    private final ProjectSessionRepository projectSessionRepository;
-    private final TerminalSessionRepository terminalSessionRepository;
-    private final ProjectRepository projectRepository;
-    private final PracticeUserRepository practiceUserRepository;
-    private final RecruiterUserRepository recruiterUserRepository;
+    private final ProjectImageService projectImageService;
+    private final ProjectSessionService projectSessionService;
+    private final TerminalCommandPolicy terminalCommandPolicy;
+    private final JwtService jwtService;
+    private final TenantAccessService tenantAccessService;
+    private final TenantRequestResolver tenantRequestResolver;
 
     private final Map<String, Sinks.Many<String>> outputSinks = new ConcurrentHashMap<>();
     private final Map<String, PipedOutputStream> inputStreams = new ConcurrentHashMap<>();
     private final Map<String, List<String>> projectSessions = new ConcurrentHashMap<>();
-    
+
     // Command interception state
     private final Map<String, StringBuilder> lineBuffers = new ConcurrentHashMap<>();
     private final Map<String, Boolean> pendingApproval = new ConcurrentHashMap<>();
-    
-    // Recruiter approval sinks
-    private final Map<String, Sinks.Many<Map<String, String>>> recruiterNotificationSinks = new ConcurrentHashMap<>();
-
-    private static final List<String> SAFE_COMMANDS = List.of(
-            "npm", "node", "ls", "cat", "cd", "pwd", "echo", "clear", 
-            "mkdir", "touch", "rm", "mv", "cp", "git", "yarn", "pnpm", "npx"
-    );
-
-    private boolean isSafeCommand(String cmd) {
-        if (cmd == null || cmd.trim().isEmpty()) return true;
-        String firstWord = cmd.trim().split("\\s+")[0];
-        return SAFE_COMMANDS.contains(firstWord);
-    }
+    private final Map<String, CommandApprovalRequest> pendingCommands = new ConcurrentHashMap<>();
+    private final Map<String, String> sessionProjectIds = new ConcurrentHashMap<>();
+    private final Map<String, String> sessionCandidateEmails = new ConcurrentHashMap<>();
 
     public void broadcastToProject(String sessionId, String message) {
         List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
@@ -72,47 +82,61 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         }
     }
 
-    public void approveCommand(String sessionId) {
-        pendingApproval.put(sessionId, false);
+    public List<CommandApprovalRequest> getPendingApprovals(String projectId) {
+        return pendingCommands.values().stream()
+                .filter(request -> projectId.equals(request.projectId()))
+                .sorted(Comparator.comparing(CommandApprovalRequest::requestedAt))
+                .toList();
+    }
+
+    public List<CommandApprovalRequest> getAllPendingApprovals() {
+        return pendingCommands.values().stream()
+                .sorted(Comparator.comparing(
+                        CommandApprovalRequest::requestedAt))
+                .toList();
+    }
+
+    public boolean respondToCommand(String sessionId, boolean approved) {
+        CommandApprovalRequest request = pendingCommands.remove(sessionId);
+        if (request == null) {
+            return false;
+        }
+        pendingApproval.remove(sessionId);
         List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
         for (String wsSessionId : sessions) {
             PipedOutputStream out = inputStreams.get(wsSessionId);
             if (out != null) {
                 try {
-                    out.write("\r".getBytes(StandardCharsets.UTF_8));
+                    if (approved) {
+                        out.write("\r".getBytes(StandardCharsets.UTF_8));
+                    } else {
+                        out.write(3); // Ctrl+C
+                    }
                     out.flush();
-                } catch (IOException ignored) {}
+                } catch (IOException ignored) {
+                    // A disconnected candidate terminal cannot consume the decision.
+                }
             }
             Sinks.Many<String> sink = outputSinks.get(wsSessionId);
-            if (sink != null) sink.tryEmitNext("\r\n\u001b[32mCommand Approved.\u001b[0m\r\n");
-        }
-    }
-
-    public void rejectCommand(String sessionId) {
-        pendingApproval.put(sessionId, false);
-        List<String> sessions = projectSessions.getOrDefault(sessionId, List.of());
-        for (String wsSessionId : sessions) {
-            PipedOutputStream out = inputStreams.get(wsSessionId);
-            if (out != null) {
-                try {
-                    out.write(3); // Ctrl+C
-                    out.flush();
-                } catch (IOException ignored) {}
+            if (sink != null) {
+                sink.tryEmitNext(approved
+                        ? "\r\n\u001b[32mCommand approved by recruiter.\u001b[0m\r\n"
+                        : "\r\n\u001b[31mCommand rejected by recruiter.\u001b[0m\r\n");
             }
-            Sinks.Many<String> sink = outputSinks.get(wsSessionId);
-            if (sink != null) sink.tryEmitNext("\r\n\u001b[31mCommand Rejected by Recruiter.\u001b[0m\r\n");
         }
-    }
-
-    public Flux<Map<String, String>> subscribeToRecruiterNotifications(String projectId) {
-        Sinks.Many<Map<String, String>> sink = recruiterNotificationSinks.computeIfAbsent(projectId, k -> Sinks.many().multicast().onBackpressureBuffer());
-        return sink.asFlux();
+        return true;
     }
 
     @Override
     public Mono<Void> handle(WebSocketSession session) {
         String wsSessionId = session.getId();
-        String sessionId = extractSessionId(session.getHandshakeInfo().getUri());
+        URI requestUri = session.getHandshakeInfo().getUri();
+        String sessionId = extractSessionId(requestUri);
+        CandidateSocketIdentity identity = authenticateCandidate(requestUri);
+        if (identity == null) {
+            log.warn("Rejected unauthenticated candidate terminal socket for session={}", sessionId);
+            return session.close(CloseStatus.POLICY_VIOLATION);
+        }
 
         log.info("WebSocket connection: session={} sessionId={}", wsSessionId, sessionId);
 
@@ -131,61 +155,50 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         }
         inputStreams.put(wsSessionId, pout);
 
-        Mono<Void> setupMono = projectSessionRepository.findById(sessionId)
+        Mono<Void> setupMono = tenantRequestResolver.resolveRequired(
+                        session.getHandshakeInfo().getHeaders().getOrigin(),
+                        session.getHandshakeInfo().getHeaders().getHost() == null
+                                ? null
+                                : session.getHandshakeInfo().getHeaders()
+                                        .getHost()
+                                        .toString())
+                .filter(settings -> settings.getId().equals(
+                        identity.tenantId()))
+                .switchIfEmpty(Mono.error(ApiException.forbidden(
+                        "Candidate terminal access denied")))
+                .then(tenantAccessService
+                .requireActiveSettings(identity.tenantId())
+                .then(projectSessionService.getAuthorizedCandidateSession(
+                        sessionId,
+                        identity.email(),
+                        identity.projectId(),
+                        identity.projectAccessId(),
+                        identity.tenantId()))
                 .flatMap(projectSession -> {
-                    // Always fetch the projectS3Key and dockerFilePath from the template to get the latest upload
                     String projectConfigId = projectSession.getProjectId();
-                    Mono<org.springframework.data.util.Pair<String, String>> projectInfoMono = (projectConfigId != null && !projectConfigId.isEmpty())
-                            ? projectRepository.findById(projectConfigId)
-                            .map(t -> org.springframework.data.util.Pair.of(
-                                    t.getProjectS3Key() != null ? t.getProjectS3Key() : (projectSession.getProjectS3Key() != null ? projectSession.getProjectS3Key() : ""),
-                                    t.getDockerFilePath() != null ? t.getDockerFilePath() : (projectSession.getDockerFilePath() != null ? projectSession.getDockerFilePath() : "Dockerfile")
-                            ))
-                            .defaultIfEmpty(org.springframework.data.util.Pair.of(
-                                    projectSession.getProjectS3Key() != null ? projectSession.getProjectS3Key() : "",
-                                    projectSession.getDockerFilePath() != null ? projectSession.getDockerFilePath() : "Dockerfile"
-                            ))
-                            : Mono.just(org.springframework.data.util.Pair.of(
-                            projectSession.getProjectS3Key() != null ? projectSession.getProjectS3Key() : "",
-                            projectSession.getDockerFilePath() != null ? projectSession.getDockerFilePath() : "Dockerfile"
-                    ));
+                    if (projectConfigId == null || projectConfigId.isBlank()) {
+                        return Mono.error(ApiException.conflict(
+                                "This challenge does not have a prepared project runtime."));
+                    }
+                    if (!projectConfigId.equals(identity.projectId())) {
+                        return Mono.error(ApiException.forbidden(
+                                "Candidate terminal access denied"));
+                    }
 
-                    return projectInfoMono.flatMap(projectInfo -> {
-                        String resolvedS3Key = projectInfo.getFirst();
-                        String dockerFilePath = projectInfo.getSecond();
-
-                        String imageTag;
-                        if (projectConfigId != null && !projectConfigId.isEmpty()) {
-                            imageTag = "mutex-template-" + projectConfigId.toLowerCase();
-                        } else if (resolvedS3Key != null && !resolvedS3Key.isEmpty()) {
-                            imageTag = "mutex-session-" + sessionId.toLowerCase();
-                        } else {
-                            imageTag = "node:20-alpine";
-                        }
-
-                        log.info("Container setup: sessionId={}, projectS3Key={}, imageTag={}, dockerFilePath={}", sessionId, resolvedS3Key, imageTag, dockerFilePath);
-
-                        Mono<String> emailMono = Mono.just("system");
-                        if ("PRACTICE".equals(projectSession.getUserRole()) || "CANDIDATE".equals(projectSession.getUserRole())) {
-                            emailMono = practiceUserRepository.findById(projectSession.getUserId())
-                                    .map(u -> u.getEmail() != null ? u.getEmail() : "system")
-                                    .defaultIfEmpty("system");
-                        } else if ("RECRUITER".equals(projectSession.getUserRole())) {
-                            emailMono = recruiterUserRepository.findById(projectSession.getUserId())
-                                    .map(u -> u.getCompanyEmail() != null ? u.getCompanyEmail() : "system")
-                                    .defaultIfEmpty("system");
-                        }
-
-                        return emailMono.flatMap(userEmail ->
-                                terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(sessionId, "RUNNING")
-                                        .switchIfEmpty(
-                                                dockerTerminalService.createAndStartContainer(
-                                                        sessionId, userEmail, imageTag, dockerFilePath, resolvedS3Key
-                                                )
-                                        )
-                        );
-                    });
-                })
+                    sessionProjectIds.put(sessionId, projectConfigId);
+                    sessionCandidateEmails.put(
+                            sessionId,
+                            projectSession.getCandidateEmail());
+                    return projectImageService.requireReadyImage(
+                                    projectConfigId,
+                                    identity.tenantId())
+                            .flatMap(projectImage -> dockerTerminalService.getOrCreateCandidateContainer(
+                                    sessionId,
+                                    projectSession.getCandidateEmail(),
+                                    projectImage,
+                                    projectSession.getExpiresAt()));
+                }))
+                .filter(ignored -> session.isOpen())
                 .doOnNext(tsObj -> {
                     TerminalSession terminalSession = tsObj;
                     try {
@@ -250,14 +263,30 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                         log.info("Interactive shell attached for container: {}", terminalSession.getContainerId());
                     } catch (Exception e) {
                         log.error("Failed to attach interactive shell: {}", e.getMessage(), e);
-                        outputSink.tryEmitNext("\r\n\033[31mTerminal Error: " + e.getMessage() + "\033[0m\r\n");
+                        throw new IllegalStateException(
+                                "Interactive shell attachment failed",
+                                e);
                     }
                 })
-                .doOnError(e -> {
-                    log.error("Failed to setup container for project {}: {}", sessionId, e.getMessage());
-                    outputSink.tryEmitNext("\r\n\033[31mError: " + e.getMessage() + "\033[0m\r\n");
-                })
-                .then();
+                .then()
+                .onErrorResume(error -> {
+                    CloseStatus closeStatus = terminalCloseStatusFor(error);
+                    if (closeStatus != null) {
+                        log.info(
+                                "Terminal setup rejected for candidate session {}: {}",
+                                sessionId,
+                                closeStatus.getReason());
+                        return session.close(closeStatus);
+                    }
+                    log.error(
+                            "Failed to setup container for candidate session {}: {}",
+                            sessionId,
+                            error.getMessage());
+                    outputSink.tryEmitNext(
+                            "\r\n\033[31mThe terminal could not be prepared. "
+                                    + "The connection will retry.\033[0m\r\n");
+                    return Mono.error(error);
+                });
 
         Mono<Void> incomingMono = session.receive()
                 .map(WebSocketMessage::getPayloadAsText)
@@ -275,19 +304,26 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                             for (char c : command.toCharArray()) {
                                 if (c == '\r') {
                                     String fullCmd = buffer.toString().trim();
-                                    if (!isSafeCommand(fullCmd)) {
-                                        pendingApproval.put(sessionId, true);
-                                        outputSink.tryEmitNext("\r\n\u001b[33mCommand '" + fullCmd + "' pending recruiter approval...\u001b[0m\r\n");
-                                        
-                                        // Notify recruiter
-                                        Sinks.Many<Map<String, String>> recruiterSink = recruiterNotificationSinks.get(sessionId);
-                                        if (recruiterSink != null) {
-                                            recruiterSink.tryEmitNext(Map.of(
-                                                "type", "COMMAND_APPROVAL",
-                                                "command", fullCmd,
-                                                "sessionId", sessionId
-                                            ));
+                                    if (!terminalCommandPolicy.isAlwaysAllowed(fullCmd)) {
+                                        String projectId = sessionProjectIds.get(sessionId);
+                                        String candidateEmail = sessionCandidateEmails.get(sessionId);
+                                        if (projectId == null || candidateEmail == null) {
+                                            return Mono.error(new IllegalStateException(
+                                                    "Candidate terminal ownership was not resolved"));
                                         }
+                                        CommandApprovalRequest approvalRequest =
+                                                new CommandApprovalRequest(
+                                                        projectId,
+                                                        sessionId,
+                                                        candidateEmail,
+                                                        fullCmd,
+                                                        LocalDateTime.now());
+                                        pendingApproval.put(sessionId, true);
+                                        pendingCommands.put(sessionId, approvalRequest);
+                                        outputSink.tryEmitNext(
+                                                "\r\n\u001b[33mThis command needs recruiter approval. "
+                                                        + "The recruiter has been notified.\u001b[0m\r\n");
+
                                         buffer.setLength(0);
                                         continue; // Do NOT write \r to out
                                     } else {
@@ -303,7 +339,6 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                                 out.write(c);
                             }
                             out.flush();
-                            dockerTerminalService.updateLastActivity(wsSessionId).subscribe();
                         } catch (IOException e) {
                             log.error("Write error", e);
                         }
@@ -315,8 +350,9 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
         Flux<WebSocketMessage> outgoing = outputSink.asFlux()
                 .map(session::textMessage);
 
-        Mono<Void> cleanup = Mono.fromRunnable(() -> {
+        Runnable cleanup = () -> {
             outputSinks.remove(wsSessionId);
+            lineBuffers.remove(wsSessionId);
             PipedOutputStream out = inputStreams.remove(wsSessionId);
             if (out != null) {
                 try {
@@ -334,21 +370,95 @@ public class TerminalWebSocketHandler implements WebSocketHandler {
                 sessions.remove(wsSessionId);
                 if (sessions.isEmpty()) {
                     projectSessions.remove(sessionId);
+                    pendingApproval.remove(sessionId);
+                    pendingCommands.remove(sessionId);
+                    sessionProjectIds.remove(sessionId);
+                    sessionCandidateEmails.remove(sessionId);
                 }
             }
 
             log.info("WebSocket disconnected: session={}", wsSessionId);
-        });
+        };
 
         return setupMono
-                .thenMany(Flux.merge(session.send(outgoing), incomingMono))
-                .then()
-                .doFinally(s -> cleanup.subscribe());
+                .then(Mono.defer(() -> {
+                    if (!session.isOpen()) {
+                        return Mono.empty();
+                    }
+                    return Flux.merge(session.send(outgoing), incomingMono).then();
+                }))
+                .doFinally(signal -> cleanup.run());
+    }
+
+    static CloseStatus terminalCloseStatusFor(Throwable error) {
+        if (!(error instanceof ApiException apiException)) {
+            return null;
+        }
+        if (HttpStatus.GONE.equals(apiException.getStatus())) {
+            return SESSION_EXPIRED;
+        }
+        if (TenantAccessService.INACTIVE_CODE.equals(
+                apiException.getCode())) {
+            return TENANT_INACTIVE;
+        }
+        if (HttpStatus.FORBIDDEN.equals(apiException.getStatus())
+                || HttpStatus.UNAUTHORIZED.equals(apiException.getStatus())) {
+            return SESSION_FORBIDDEN;
+        }
+        if (HttpStatus.NOT_FOUND.equals(apiException.getStatus())) {
+            return SESSION_NOT_FOUND;
+        }
+        return null;
     }
 
     private String extractSessionId(URI uri) {
         String path = uri.getPath();
         String[] parts = path.split("/");
         return parts[parts.length - 1];
+    }
+
+    private CandidateSocketIdentity authenticateCandidate(URI uri) {
+        try {
+            String token = UriComponentsBuilder.fromUri(uri)
+                    .build()
+                    .getQueryParams()
+                    .getFirst("token");
+            if (token == null || token.isBlank()) {
+                return null;
+            }
+            Claims claims = jwtService.parseToken(token);
+            String role = claims.get("role", String.class);
+            String email = claims.get("email", String.class);
+            String subject = claims.getSubject();
+            String tenantId = claims.get("tenantId", String.class);
+            String projectId = claims.get("projectId", String.class);
+            String projectAccessId = claims.get(
+                    "projectAccessId",
+                    String.class);
+            if (!"CANDIDATE".equals(role)
+                    || email == null || email.isBlank()
+                    || subject == null
+                    || !subject.equalsIgnoreCase(email)
+                    || tenantId == null || tenantId.isBlank()
+                    || projectId == null || projectId.isBlank()
+                    || projectAccessId == null
+                    || projectAccessId.isBlank()) {
+                return null;
+            }
+            return new CandidateSocketIdentity(
+                    email,
+                    tenantId,
+                    projectId,
+                    projectAccessId);
+        } catch (Exception error) {
+            return null;
+        }
+    }
+
+    private record CandidateSocketIdentity(
+            String email,
+            String tenantId,
+            String projectId,
+            String projectAccessId) {
     }
 }

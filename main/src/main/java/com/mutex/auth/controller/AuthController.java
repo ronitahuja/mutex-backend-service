@@ -1,8 +1,13 @@
 package com.mutex.auth.controller;
 
 import com.mutex.auth.dto.*;
+import com.mutex.auth.security.CandidateRequestScope;
+import com.mutex.auth.security.TenantRequestScope;
 import com.mutex.auth.service.AuthService;
+import com.mutex.auth.service.PublicAuthRateLimitService;
 import com.mutex.common.dto.ApiResponse;
+import com.mutex.common.exception.ApiException;
+import com.mutex.tenant.service.TenantRequestResolver;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -10,8 +15,10 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
 @RestController
@@ -21,88 +28,126 @@ import reactor.core.publisher.Mono;
 @Tag(name = "Authentication", description = "User authentication and registration")
 public class AuthController {
     private final AuthService authService;
-
-    @PostMapping("/signup/practice")
-    @ResponseStatus(HttpStatus.CREATED)
-    @Operation(summary = "Register a new practice user")
-    public Mono<ApiResponse<AuthResponse>> signupPractice(@Valid @RequestBody SignupPracticeRequest request) {
-        log.info("Practice user signup: {}", request.email());
-        return authService.signupPractice(request)
-                .map(resp -> ApiResponse.success("Registration successful", resp));
-    }
+    private final TenantRequestResolver tenantRequestResolver;
+    private final PublicAuthRateLimitService publicAuthRateLimitService;
 
     @PostMapping("/login/tenant-admin")
     @Operation(summary = "Login as tenant admin")
-    public Mono<ApiResponse<LoginResponse>> loginTenantAdmin(@Valid @RequestBody LoginRequest request) {
-        return authService.loginTenantAdmin(request)
-                .map(resp -> ApiResponse.success("Login successful", resp));
-    }
-
-    @PostMapping("/login/practice")
-    @Operation(summary = "Login as practice user")
-    public Mono<ApiResponse<LoginResponse>> loginPractice(@Valid @RequestBody LoginRequest request) {
-        return authService.loginPractice(request)
+    public Mono<ApiResponse<LoginResponse>> loginTenantAdmin(
+            @Valid @RequestBody LoginRequest request,
+            ServerWebExchange exchange) {
+        return tenantRequestResolver.resolveRequired(exchange)
+                .flatMap(tenant -> publicAuthRateLimitService
+                        .checkAccountLogin(
+                                tenant.getId(),
+                                request.email(),
+                                "tenant-admin")
+                        .then(authService.loginTenantAdmin(
+                                request,
+                                tenant.getId())))
                 .map(resp -> ApiResponse.success("Login successful", resp));
     }
 
     @PostMapping("/login/recruiter")
     @Operation(summary = "Login as recruiter user")
-    public Mono<ApiResponse<LoginResponse>> loginRecruiter(@Valid @RequestBody LoginRequest request) {
-        return authService.loginRecruiter(request)
+    public Mono<ApiResponse<LoginResponse>> loginRecruiter(
+            @Valid @RequestBody LoginRequest request,
+            ServerWebExchange exchange) {
+        return tenantRequestResolver.resolveRequired(exchange)
+                .flatMap(tenant -> publicAuthRateLimitService
+                        .checkAccountLogin(
+                                tenant.getId(),
+                                request.email(),
+                                "recruiter")
+                        .then(authService.loginRecruiter(
+                                request,
+                                tenant.getId())))
                 .map(resp -> ApiResponse.success("Login successful", resp));
     }
 
-    @PostMapping("/verify-email")
-    @Operation(summary = "Verify email with OTP and get auth token")
-    public Mono<ApiResponse<LoginResponse>> verifyEmail(
-            @RequestParam String email,
-            @RequestParam String otp,
-            @RequestParam(defaultValue = "PRACTICE") String role) {
-        return authService.verifyEmail(email, otp, role)
-                .map(resp -> ApiResponse.success("Email verified. Welcome to Mutex!", resp));
+    @GetMapping("/candidate-invitations/{invitationToken}")
+    @Operation(summary = "Check whether a candidate invitation can be started")
+    public Mono<ApiResponse<CandidateInvitationAvailability>> checkCandidateInvitation(
+            @PathVariable String invitationToken,
+            ServerWebExchange exchange) {
+        return tenantRequestResolver.resolveRequired(exchange)
+                .flatMap(tenant -> authService.checkCandidateInvitation(
+                        invitationToken,
+                        tenant.getId()))
+                .map(resp -> ApiResponse.success(resp.message(), resp));
     }
 
-    @PostMapping("/resend-otp")
-    @Operation(summary = "Resend OTP for email verification")
-    public Mono<ApiResponse<AuthResponse>> resendOtp(
-            @RequestParam String email,
-            @RequestParam(defaultValue = "PRACTICE") String role) {
-        return authService.resendOtp(email, role)
-                .map(resp -> ApiResponse.success("OTP sent", resp));
-    }
-
-    @PostMapping("/send-candidate-otp")
-    @Operation(summary = "Send OTP to candidate for a specific project")
+    @PostMapping("/candidate-invitations/{invitationToken}/otp")
+    @Operation(summary = "Send OTP for a candidate invitation link")
     public Mono<ApiResponse<AuthResponse>> sendCandidateOtp(
-            @RequestParam String email,
-            @RequestParam String projectId) {
-        return authService.sendCandidateOtp(email, projectId)
+            @PathVariable String invitationToken,
+            ServerWebExchange exchange) {
+        return tenantRequestResolver.resolveRequired(exchange)
+                .flatMap(tenant -> publicAuthRateLimitService
+                        .checkCandidateOtpSend(
+                                tenant.getId(),
+                                invitationToken)
+                        .then(authService.sendCandidateOtp(
+                                invitationToken,
+                                tenant.getId())))
                 .map(resp -> ApiResponse.success("OTP sent", resp));
     }
 
-    @PostMapping("/login/candidate")
-    @Operation(summary = "Login as candidate for an interview project")
-    public Mono<ApiResponse<LoginResponse>> loginCandidate(
-            @RequestParam String email,
+    @PostMapping("/candidate-invitations/{invitationToken}/verify")
+    @Operation(summary = "Verify OTP and login for a candidate invitation link")
+    public Mono<ApiResponse<CandidateLoginResponse>> loginCandidate(
+            @PathVariable String invitationToken,
             @RequestParam String otp,
-            @RequestParam String projectId) {
-        return authService.loginCandidate(email, otp, projectId)
+            ServerWebExchange exchange) {
+        if (otp == null || !otp.matches("\\d{4,10}")) {
+            return Mono.error(ApiException.badRequest(
+                    "Enter a valid verification code"));
+        }
+        return tenantRequestResolver.resolveRequired(exchange)
+                .flatMap(tenant -> publicAuthRateLimitService
+                        .checkCandidateOtpVerify(
+                                tenant.getId(),
+                                invitationToken)
+                        .then(authService.loginCandidate(
+                                invitationToken,
+                                otp,
+                                tenant.getId())))
                 .map(resp -> ApiResponse.success("Login successful. Interview session started.", resp));
     }
 
     @GetMapping("/me")
+    @PreAuthorize("hasAnyRole('RECRUITER', 'CANDIDATE')")
     @Operation(summary = "Get current user info", security = @SecurityRequirement(name = "Bearer Authentication"))
     public Mono<ApiResponse<Object>> getCurrentUser(Authentication authentication) {
         String userId = authentication.getName();
         String role = authentication.getAuthorities().stream()
                 .findFirst()
                 .map(a -> a.getAuthority().replace("ROLE_", ""))
-                .orElse("PRACTICE");
-        return authService.getCurrentUser(userId, role)
-                .map(user -> ApiResponse.success(user));
+                .orElse("");
+        if ("CANDIDATE".equals(role)) {
+            CandidateRequestScope scope =
+                    CandidateRequestScope.require(authentication);
+            return authService.getCurrentCandidate(scope)
+                    .map(user -> ApiResponse.success((Object) user));
+        }
+        return authService.getCurrentUser(
+                        userId,
+                        role,
+                        TenantRequestScope.requireTenantId(authentication))
+                .map(user -> ApiResponse.success((Object) user));
+    }
+
+    @GetMapping("/session")
+    @PreAuthorize("hasAnyRole('ADMIN', 'TENANT_ADMIN', 'RECRUITER', 'CANDIDATE')")
+    @Operation(
+            summary = "Validate the current authenticated session",
+            security = @SecurityRequirement(name = "Bearer Authentication"))
+    public Mono<ApiResponse<Void>> validateSession() {
+        return Mono.just(ApiResponse.successMessage("Session is active"));
     }
 
     @PutMapping("/me")
+    @PreAuthorize("hasRole('RECRUITER')")
     @Operation(summary = "Update current user profile", security = @SecurityRequirement(name = "Bearer Authentication"))
     public Mono<ApiResponse<UserProfile>> updateCurrentUser(
             Authentication authentication,
@@ -111,8 +156,12 @@ public class AuthController {
         String role = authentication.getAuthorities().stream()
                 .findFirst()
                 .map(a -> a.getAuthority().replace("ROLE_", ""))
-                .orElse("PRACTICE");
-        return authService.updateCurrentUser(userId, role, request.name())
+                .orElse("");
+        return authService.updateCurrentUser(
+                        userId,
+                        role,
+                        request.name(),
+                        TenantRequestScope.requireTenantId(authentication))
                 .map(user -> ApiResponse.success("Profile updated", user));
     }
 }

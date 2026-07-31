@@ -9,13 +9,15 @@ public record ProjectResponse(
         String projectId,
         String name,
         String description,
-        String projectS3Key,
+        String projectArchiveKey,
         String dockerFilePath,
         String status,
         long elapsedSeconds,
         LocalDateTime createdAt,
         LocalDateTime updatedAt,
         LocalDateTime submittedAt,
+        LocalDateTime expiresAt,
+        long remainingSeconds,
         java.util.List<LlmOptionPublic> llmOptions
 ) {
 }

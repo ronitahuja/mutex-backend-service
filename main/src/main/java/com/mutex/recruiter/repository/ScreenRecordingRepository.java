@@ -9,28 +9,82 @@ import reactor.core.publisher.Mono;
 
 @Repository
 public interface ScreenRecordingRepository extends ReactiveMongoRepository<ScreenRecording, String> {
-    @Query("{ 'recruiterProjectId': ?0, 'userEmail': ?1, 'status': ?2, 'active': 1 }")
-    Mono<ScreenRecording> findByRecruiterProjectIdAndUserEmailAndStatus(
-            String recruiterProjectId, String userEmail, String status);
+    Mono<ScreenRecording>
+    findFirstByProjectSessionIdAndActiveOrderByStartedAtDesc(
+            String projectSessionId,
+            int active);
 
-    @Query("{ 'recruiterProjectId': ?0, 'active': 1 }")
-    Flux<ScreenRecording> findByRecruiterProjectId(String recruiterProjectId);
+    Mono<ScreenRecording>
+    findFirstByTenantIdAndProjectSessionIdAndActiveOrderByStartedAtDesc(
+            String tenantId,
+            String projectSessionId,
+            int active);
 
-    @Query("{ 'recruiterProjectId': ?0, 'userEmail': ?1, 'active': 1 }")
-    Flux<ScreenRecording> findByRecruiterProjectIdAndUserEmail(String recruiterProjectId, String userEmail);
-    
-    @Query("{ 'recruiterId': ?0, 'recruiterProjectId': ?1, 'status': ?2, 'active': 1 }")
-    Flux<ScreenRecording> findByRecruiterIdAndRecruiterProjectIdAndStatus(
-            String recruiterId, String recruiterProjectId, String status);
+    Flux<ScreenRecording>
+    findAllByProjectIdAndCandidateEmailAndStatusAndActiveOrderByStartedAtDescIdDesc(
+            String projectId,
+            String candidateEmail,
+            String status,
+            int active);
 
-    @Query("{ 'recruiterId': ?0, 'recruiterProjectId': ?1, 'userEmail': ?2, 'status': ?3, 'active': 1 }")
-    Flux<ScreenRecording> findByRecruiterIdAndRecruiterProjectIdAndUserEmailAndStatus(
-            String recruiterId, String recruiterProjectId, String userEmail, String status);
+    Flux<ScreenRecording>
+    findAllByTenantIdAndProjectIdAndCandidateEmailAndStatusAndActiveOrderByStartedAtDescIdDesc(
+            String tenantId,
+            String projectId,
+            String candidateEmail,
+            String status,
+            int active);
 
-    Mono<Void> deleteByRecruiterProjectId(String recruiterProjectId);
+    Flux<ScreenRecording>
+    findAllByProjectIdAndCandidateEmailAndActiveOrderByStartedAtDescIdDesc(
+            String projectId,
+            String candidateEmail,
+            int active);
+
+    @Query("{ 'projectId': ?0, 'active': 1 }")
+    Flux<ScreenRecording> findByProjectId(String projectId);
+
+    @Query("{ 'tenantId': ?0, 'projectId': ?1, 'active': 1 }")
+    Flux<ScreenRecording> findByTenantIdAndProjectId(
+            String tenantId,
+            String projectId);
+
+    @Query("{ 'projectId': ?0, 'candidateEmail': ?1, 'active': 1 }")
+    Flux<ScreenRecording> findByProjectIdAndCandidateEmail(
+            String projectId,
+            String candidateEmail);
+
+    @Query("{ 'recruiterId': ?0, 'projectId': ?1, 'status': ?2, 'active': 1 }")
+    Flux<ScreenRecording> findByRecruiterIdAndProjectIdAndStatus(
+            String recruiterId, String projectId, String status);
+
+    @Query("{ 'recruiterId': ?0, 'projectId': ?1, 'active': 1 }")
+    Flux<ScreenRecording> findByRecruiterIdAndProjectId(
+            String recruiterId, String projectId);
+
+    @Query("{ 'recruiterId': ?0, 'projectId': ?1, 'candidateEmail': ?2, 'status': ?3, 'active': 1 }")
+    Flux<ScreenRecording> findByRecruiterIdAndProjectIdAndCandidateEmailAndStatus(
+            String recruiterId, String projectId, String candidateEmail, String status);
+
+    @Query("{ 'recruiterId': ?0, 'projectId': ?1, 'candidateEmail': ?2, 'active': 1 }")
+    Flux<ScreenRecording> findByRecruiterIdAndProjectIdAndCandidateEmail(
+            String recruiterId, String projectId, String candidateEmail);
+
+    @Query("{ 'tenantId': ?0, 'recruiterId': ?1, 'projectId': ?2, 'candidateEmail': ?3, 'active': 1 }")
+    Flux<ScreenRecording>
+    findByTenantIdAndRecruiterIdAndProjectIdAndCandidateEmail(
+            String tenantId,
+            String recruiterId,
+            String projectId,
+            String candidateEmail);
+
+    Mono<Void> deleteByProjectId(String projectId);
 
     @Query("{ '_id': ?0, 'active': 1 }")
     Mono<ScreenRecording> findById(String id);
+
+    @Query("{ '_id': ?0, 'tenantId': ?1, 'active': 1 }")
+    Mono<ScreenRecording> findByIdAndTenantId(String id, String tenantId);
 
     @Query("{ 'active': 1 }")
     Flux<ScreenRecording> findAll();

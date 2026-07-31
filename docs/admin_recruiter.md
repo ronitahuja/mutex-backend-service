@@ -1,840 +1,330 @@
-# Java-Level Module Deep Dive: `admin_recruiter`
+# Account Delegation and Recruiter Ownership
 
-This document provides the exact line-by-line, code-block style explanation of the **Admin and Recruiter** module, covering every file and every method responsible for dashboard operations, project management, and screen recording tracking.
+Last reviewed: 2026-07-31
 
----
+## Platform Admin Scope
 
-## 1. `AdminController.java`
+Platform administrators manage identities and organizations:
 
-The `AdminController` provides super-user capabilities to manage platform data. All endpoints are protected by `ROLE_ADMIN` via `SecurityConfig`.
+- Platform-admin accounts.
+- Tenant organizations and tenant-admin accounts.
 
-```java
-@RestController
-@RequestMapping("/api/admin")
-@RequiredArgsConstructor
-@Slf4j
-public class AdminController {
-    private final ProjectService projectService;
-    private final ProjectGeneratorService projectGeneratorService;
-    private final RecruiterUserRepository recruiterUserRepository;
-    private final PasswordEncoder passwordEncoder;
-    private final LocalStorageService localStorageService;
-```
-*   `@RestController`: Marks this class to serve REST API responses.
-*   `@RequestMapping("/api/admin")`: Base URL for all admin operations.
-*   Dependency Injection brings in all required services.
+They do not create, generate, upload, publish, toggle, test, or delete coding projects. The former platform project endpoints under `/api/admin/projects` were removed.
 
-```java
-    @PostMapping(value = "/projects/{id}/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Mono<ApiResponse<Map<String, String>>> uploadProjectFiles(
-            @PathVariable String id,
-            @RequestPart("file") org.springframework.http.codec.multipart.FilePart file) {
-        return localStorageService.saveProjectZip(id, file)
-                .flatMap(key ->
-                        projectService.getProjectById(id, true, null)
-                                .flatMap(existing -> {
-                                    existing.setProjectS3Key(key);
-                                    return projectService.saveProject(existing);
-                                })
-                                .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
-                );
-    }
-```
-*   `uploadProjectFiles()`: Uploads a ZIP file for a project template.
-*   `localStorageService.saveProjectZip()`: Streams the multipart file to disk/S3.
-*   `projectService.getProjectById(id, true, null)`: Fetches the project. The `true` bypasses standard ownership checks because admins can access any project.
-*   Sets the `projectS3Key` and saves the entity back to MongoDB.
+`AdminController` exposes independent tenant CRUD plus tenant-admin onboarding
+and update operations. `AdminAuthController` owns platform-admin
+login/profile/user CRUD. All responses must remove password hashes.
 
-```java
-    @GetMapping("/projects/{id}/files-tree")
-    public Mono<ApiResponse<List<String>>> getProjectFilesTree(@PathVariable String id) {
-        String key = "projects/" + id + ".zip";
-        List<String> tree = localStorageService.getZipFileTree(key);
-        return Mono.just(ApiResponse.success("File tree retrieved", tree));
-    }
-```
-*   `getProjectFilesTree()`: Retrieves the directory structure inside the uploaded ZIP.
+Tenant create/update multipart requests require company name and one
+allowlisted `themeColor`. Creation also requires a supported image logo.
+Update may omit a replacement file only when the tenant
+already has a stored `companyLogoKey`; that persisted asset satisfies the
+mandatory logo contract. The supported theme values are `#EA580C`, `#2563EB`,
+`#4F46E5`, `#7C3AED`, `#0F766E`, and `#E11D48`. Missing or crafted values are
+rejected server-side rather than trusted as arbitrary frontend CSS.
 
-```java
-    @PostMapping("/projects/generate")
-    public Mono<ApiResponse<Project>> generateProject(@RequestBody Map<String, String> request) {
-        String description = request.get("description");
-        String dockerImage = request.get("dockerImage");
-        String difficulty = request.get("difficulty");
-        String category = request.get("category");
-        String language = request.get("language");
-        String apiKey = request.get("apiKey");
-        String model = request.getOrDefault("model", "gpt-4o");
-        // isPublic = true, ownerId = null for Admins
-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, true, null, apiKey, model)
-                .map(ApiResponse::success);
-    }
-```
-*   `generateProject()`: Uses the AI generator service to build a project from a prompt.
-*   `request.get(...)`: Extracts configuration variables from the JSON request body.
-*   `request.getOrDefault("model", "gpt-4o")`: Extracts the requested AI model, defaulting to "gpt-4o" if not specified.
-*   `projectGeneratorService.generateProject(...)`: Passes all parameters, including the optional API key and model identifier, with `isPublic=true` and `ownerId=null` because admin-generated projects are globally available templates.
+Tenant-admin creation accepts individual name/email/phone and a selected
+existing `tenantId`. It never creates another settings record and never
+accepts company/logo/theme. Tenant-admin update changes only individual
+identity fields plus the selected existing tenant assignment. Reassignment
+does not move recruiters or branding; it recounts both tenants, deactivates an
+empty source, and activates a pending destination only when the moved
+administrator is already verified.
 
+## Delegated Account Hierarchy
 
-```java
-    @GetMapping("/projects/{id}/file-content")
-    public Mono<ApiResponse<String>> getProjectFileContent(
-            @PathVariable String id,
-            @RequestParam String path) {
-        String key = "projects/" + id + ".zip";
-        String content = localStorageService.getZipFileContent(key, path);
-        if (content == null) {
-            return Mono.just(ApiResponse.success("Not found or binary file", ""));
-        }
-        return Mono.just(ApiResponse.success("File content", content));
-    }
-```
-*   `getProjectFileContent()`: Reads a specific file out of the ZIP archive. Returns an empty string if it's a binary file or not found.
+Account creation and access follow one direction:
 
-```java
-    @GetMapping("/projects")
-    public Flux<Project> listAllProjects() {
-        return projectService.getAdminTemplatesIncludingInactive();
-    }
-```
-*   `listAllProjects()`: Admin view of all projects, including those marked as `ARCHIVED` or `INACTIVE`.
+1. A platform admin creates a tenant through `/api/admin/tenants`.
+2. A platform admin assigns one or more tenant administrators to that existing tenant through `/api/admin/tenant-admins`.
+3. An authenticated tenant admin lists, creates, and removes recruiters through `/api/tenant-admin/recruiters`.
+4. An authenticated recruiter grants candidate access to an owned project and distributes its interview link.
+5. A candidate enters only through that project-specific link and OTP verification.
 
-```java
-    @PostMapping("/projects")
-    @ResponseStatus(HttpStatus.CREATED)
-    public Mono<ApiResponse<Project>> createProject(@RequestBody Project project) {
-        if (project.getId() == null || project.getId().isBlank()) {
-            project.setId(UUID.randomUUID().toString());
-        }
-        if (project.getTestCases() == null) project.setTestCases(new HashMap<>());
-        if (project.getTags() == null) project.setTags(new ArrayList<>());
+There is no `/api/admin/recruiters` contract. Platform admins cannot list, create, or remove recruiter accounts. Tenant recruiter operations derive and enforce `tenantId` from the authenticated tenant, so one tenant cannot manage another tenant's team.
 
-        project.setPublic(true);
-        project.setOwnerId(null);
+## Tenant Lifecycle
 
-        return projectService.saveProject(project)
-                .map(saved -> ApiResponse.success("Project created", saved));
-    }
-```
-*   `createProject()`: Manually creates a new global template. Forces `isPublic = true` and `ownerId = null`.
+The shared `tenant_settings` document persists `number_of_admins` and
+`is_tenant_active`. Platform-created tenants start with zero administrators
+and remain inactive. Assigning administrators recomputes the count; the first
+successful tenant-admin login activates a tenant that has never previously
+been activated or explicitly disabled. Platform admins can activate/deactivate
+a whole tenant through `PATCH /api/admin/tenants/{tenantId}/status`; activation
+requires at least one active tenant-admin account, and an explicit
+deactivation is never reversed by login.
 
-```java
-    @PutMapping("/projects/{id}")
-    public Mono<ApiResponse<Project>> updateProject(
-            @PathVariable String id,
-            @RequestBody Project project) {
-        return projectService.getProjectById(id, true, null)
-                .flatMap(existing -> {
-                    if (project.getName() != null) existing.setName(project.getName());
-                    if (project.getDescription() != null) existing.setDescription(project.getDescription());
-                    if (project.getReadme() != null) existing.setReadme(project.getReadme());
-                    if (project.getDifficulty() != null) existing.setDifficulty(project.getDifficulty());
-                    if (project.getTags() != null) existing.setTags(project.getTags());
-                    if (project.getLanguages() != null) existing.setLanguages(project.getLanguages());
-                    if (project.getCategory() != null) existing.setCategory(project.getCategory());
-                    if (project.getProjectS3Key() != null) existing.setProjectS3Key(project.getProjectS3Key());
-                    if (project.getTestCases() != null) existing.setTestCases(project.getTestCases());
-                    if (project.getDockerFilePath() != null) existing.setDockerFilePath(project.getDockerFilePath());
-                    if (project.getEstimatedMinutes() > 0) existing.setEstimatedMinutes(project.getEstimatedMinutes());
-                    if (project.getOrder() >= 0) existing.setOrder(project.getOrder());
-                    if (project.getStatus() != null) existing.setStatus(project.getStatus());
-                    return projectService.saveProject(existing);
-                })
-                .map(saved -> ApiResponse.success("Project updated", saved));
-    }
-```
-*   `updateProject()`: Exposes a PUT endpoint `/api/admin/projects/{id}` to update project configurations.
-*   `@PathVariable String id`: Extracts the target project ID from the request URI path.
-*   `@RequestBody Project project`: Receives the updated project entity properties from the request body.
-*   `projectService.getProjectById(id, true, null)`: Fetches the existing project from MongoDB, using `true` to bypass ownership checks.
-*   `if (project.getX() != null) existing.setX(...)`: Individually maps non-null payload fields (name, description, readme, difficulty, tags, languages, category, projectS3Key, testCases, dockerFilePath, estimatedMinutes, order, status) to avoid overwriting existing properties with nulls.
-*   `projectService.saveProject(existing)`: Saves the modified entity back to MongoDB.
-*   `map(saved -> ...)`: Wraps the updated and saved project in a successful `ApiResponse` container.
+`DELETE /api/admin/tenant-admins/{id}` soft-removes one tenant administrator,
+recalculates the active administrator count, and automatically deactivates the
+tenant when the last administrator is removed. Removing one of several
+administrators leaves the tenant's existing active/inactive state unchanged.
 
+Tenant-admin and recruiter login plus every already-issued account JWT validate
+the current shared tenant setting. Invitation preflight/OTP and every scoped
+candidate JWT resolve that same tenant through the owning recruiter/project.
+Terminal and screen-stream WebSocket handshakes reuse the same check. An
+inactive tenant therefore blocks all tenant admins, recruiters, invitation
+sharing, invited candidates, and candidates already taking an assessment
+without destroying their rows. HTTP returns stable code `TENANT_INACTIVE`;
+real-time transports close with private code `4008`. Reactivation restores
+access for otherwise active accounts and unexpired invitations/sessions.
 
-```java
-    @PatchMapping("/projects/{id}/toggle")
-    public Mono<ApiResponse<Project>> toggleActive(@PathVariable String id) {
-        return projectService.getProjectById(id, true, null)
-                .flatMap(p -> {
-                    p.setStatus(p.getStatus().equals("ACTIVE") ? "ARCHIVED" : "ACTIVE");
-                    return projectService.saveProject(p);
-                })
-                .map(p -> ApiResponse.success("Project status toggled", p));
-    }
-```
-*   `toggleActive()`: Toggles a project's visibility between `ACTIVE` and `ARCHIVED`.
+## Shared Tenant Branding
 
-```java
-    @DeleteMapping("/projects/{id}")
-    public Mono<ApiResponse<Void>> deleteProject(@PathVariable String id) {
-        return projectService.deleteProject(id, true, null)
-                .thenReturn(ApiResponse.success("Project deleted", null));
-    }
-```
-*   `deleteProject()`: Triggers a hard or soft delete of the project via the service.
+`tenant_settings` is the single source of truth for a tenant's company name,
+company logo key, and allowlisted theme. The document `_id` is the tenant ID;
+there is no duplicate `tenantId` field in this collection. Every `TenantUser`
+and `RecruiterUser` stores that `_id` as its `tenantId` foreign-key reference,
+so multiple tenant-admin accounts can independently manage the same
+organization without duplicating branding. Recruiter and tenant-admin
+login/profile responses resolve branding through that reference;
+account-local company fields are not authoritative.
 
-```java
-    @PutMapping("/projects/{id}/testcases/{tcId}")
-    public Mono<ApiResponse<Project>> upsertTestCase(
-            @PathVariable String id, @PathVariable String tcId,
-            @RequestBody Map<String, Object> testCase) {
-        return projectService.getProjectById(id, true, null)
-                .flatMap(p -> {
-                    Map<String, Object> tcs = p.getTestCases();
-                    if (tcs == null) tcs = new HashMap<>();
-                    testCase.put("id", tcId);
-                    tcs.put(tcId, testCase);
-                    p.setTestCases(tcs);
-                    return projectService.saveProject(p);
-                })
-                .map(saved -> ApiResponse.success("Test case saved", saved));
-    }
-```
-*   `upsertTestCase()`: Maps to PUT `/api/admin/projects/{id}/testcases/{tcId}` to save/update a specific test case within the project.
-*   `@PathVariable String id`: Extracts the project identifier from the path.
-*   `@PathVariable String tcId`: Extracts the testcase identifier from the path.
-*   `@RequestBody Map<String, Object> testCase`: Captures the testcase properties as a generic Map.
-*   `projectService.getProjectById(id, true, null)`: Retrieves the target project, bypassing admin scope constraints.
-*   `p.getTestCases()`: Reads the existing testcases map on the project.
-*   `if (tcs == null) tcs = new HashMap<>()`: Reconstructs the map if null.
-*   `testCase.put("id", tcId)`: Explicitly anchors the key within the test case payload.
-*   `tcs.put(tcId, testCase)`: Appends or replaces the key-value pair.
-*   `p.setTestCases(tcs)`: Updates the project with the mutated testcase dictionary.
-*   `projectService.saveProject(p)`: Commits the updated project document to MongoDB.
-*   `map(saved -> ...)`: Transforms the result to a successful `ApiResponse` envelope containing the saved project.
+Every active recruiter may read `GET /api/recruiter/branding`; the sanitized
+response includes tenant-admin name/email/phone as read-only context plus the
+shared brand. Recruiters have no branding write endpoint and cannot update
+organization settings by manipulating the client or calling the API directly.
+Tenant admins update the shared record through
+`PUT /api/tenant-admin/branding`; platform admins update it through tenant
+maintenance. A save through either authorized path updates the one
+`tenant_settings` record, so every tenant admin and recruiter in that tenant
+receives the same branding. Tenant admins may edit their own display name
+through `PUT /api/tenant-admin/me`; that personal update does not modify the
+shared tenant settings.
 
+Every persisted account has creator provenance:
 
-```java
-    @DeleteMapping("/projects/{id}/testcases/{tcId}")
-    public Mono<ApiResponse<Project>> deleteTestCase(
-            @PathVariable String id, @PathVariable String tcId) {
-        return projectService.getProjectById(id, true, null)
-                .flatMap(p -> {
-                    if (p.getTestCases() != null) p.getTestCases().remove(tcId);
-                    return projectService.saveProject(p);
-                })
-                .map(saved -> ApiResponse.success("Test case deleted", saved));
-    }
-```
-*   `deleteTestCase()`: Maps to DELETE `/api/admin/projects/{id}/testcases/{tcId}` to delete a specific testcase.
-*   `@PathVariable String id`: Extracts project ID from path.
-*   `@PathVariable String tcId`: Extracts testcase ID from path to delete.
-*   `projectService.getProjectById(id, true, null)`: Fetches the project template bypassing access restrictions.
-*   `if (p.getTestCases() != null) p.getTestCases().remove(tcId)`: Safely removes the test case from the Map by key.
-*   `projectService.saveProject(p)`: Saves the modified project back to MongoDB.
-*   `map(saved -> ...)`: Maps the saved project to a success response envelope.
+- `AdminUser.createdBy` stores the creating platform-admin `_id`.
+- `TenantUser.createdBy` stores the creating platform-admin `_id`.
+- `RecruiterUser.createdBy` stores the creating tenant-admin `_id`.
 
+The value is always derived from the authenticated principal and is never
+accepted from a request body. Accounts created by bootstrap/seed code or
+inserted manually use the literal `SYSTEM`.
 
-```java
-    @GetMapping("/recruiters")
-    public Flux<RecruiterUser> listRecruiters() {
-        return recruiterUserRepository.findAll()
-                .map(r -> {
-                    r.setPasswordHash(null);
-                    return r;
-                });
-    }
-```
-*   `listRecruiters()`: Fetches all recruiters. Critically strips the `passwordHash` before sending to the frontend.
+Every persisted user account also stores canonical Mongo booleans
+`email_verified` and `phone_verified`. This applies to `admin_users`,
+`tenant_users`, and `recruiter_users`; missing values are safely false. Tenant
+administrator and recruiter email onboarding sets `email_verified=true` only
+after the token-bound password flow completes. There is no phone-verification
+flow yet, so `phone_verified` remains false unless a future verified workflow
+explicitly changes it. Candidate identities remain in invitation/session
+records and do not create a fourth user collection.
 
-```java
-    @PostMapping("/recruiters")
-    @ResponseStatus(HttpStatus.CREATED)
-    public Mono<ApiResponse<RecruiterUser>> createRecruiter(@RequestBody CreateRecruiterRequest req) {
-        return recruiterUserRepository.existsByCompanyEmail(req.companyEmail())
-                .flatMap(exists -> {
-                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
-                    RecruiterUser r = RecruiterUser.builder()
-                            .id(UUID.randomUUID().toString())
-                            .name(req.name())
-                            .companyEmail(req.companyEmail())
-                            .passwordHash(passwordEncoder.encode(req.password()))
-                            .companyName(req.companyName() != null ? req.companyName() : "")
-                            .companyWebsite(req.companyWebsite() != null ? req.companyWebsite() : "")
-                            .role(UserRole.RECRUITER)
-                            .emailVerified(true)
-                            .createdAt(LocalDateTime.now())
-                            .updatedAt(LocalDateTime.now())
-                            .build();
-                    return recruiterUserRepository.save(r);
-                })
-                .map(saved -> {
-                    saved.setPasswordHash(null);
-                    return ApiResponse.success("Recruiter created", saved);
-                });
-    }
-```
-*   `createRecruiter()`: Allows an Admin to manually bypass OTP flows and forcefully create a new Recruiter account.
-*   `@ResponseStatus(HttpStatus.CREATED)`: Returns HTTP 201 Created status on success.
-*   `recruiterUserRepository.existsByCompanyEmail(...)`: Confirms uniqueness of recruiter's email.
-*   `ApiException.conflict(...)`: Raises an HTTP 409 error if the email is already registered.
-*   `passwordEncoder.encode(req.password())`: Encrypts the raw password string.
-*   `RecruiterUser.builder()`: Hydrates the entity model properties.
-*   `role(UserRole.RECRUITER)`: Formally sets the user's authorization role.
-*   `emailVerified(true)`: Sets verification status to true directly.
-*   `recruiterUserRepository.save(r)`: Persists the recruiter entity in MongoDB.
-*   `saved.setPasswordHash(null)`: Strips the password hash from the successful response payload.
+The Mongo read adapter recognizes the former camel-case verification keys for
+existing account documents. New writes use only the canonical snake-case
+field mapping.
 
+## Recruiter Project Scope
 
-```java
-    @DeleteMapping("/recruiters/{id}")
-    public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id) {
-        return recruiterUserRepository.findById(id)
-                .doOnNext(r -> {
-                    r.setActive(0);
-                    r.setCompanyEmail(r.getCompanyEmail() + "_deleted_" + System.currentTimeMillis());
-                })
-                .flatMap(recruiterUserRepository::save)
-                .thenReturn(ApiResponse.success("Recruiter removed", null));
-    }
-```
-*   `deleteRecruiter()`: **Soft Delete Mechanism**. It sets `active = 0`. It also alters the `companyEmail` by appending `_deleted_TIMESTAMP`. This frees up the original email in MongoDB's unique index, allowing the recruiter to sign up again later if needed.
+Only authenticated recruiters own assessment projects. Project APIs are under `/api/recruiter/projects`.
 
-```java
-    @GetMapping("/tenant-admins")
-    public Flux<TenantUser> listTenantAdmins() {
-        return tenantUserRepository.findAll()
-                .map(t -> {
-                    t.setPasswordHash(null);
-                    return t;
-                });
-    }
-```
-*   `listTenantAdmins()`: Fetches all tenant administrators. Strips the `passwordHash` before sending to the frontend.
+`ProjectService` requires `Project.ownerId == authentication.getName()` for reads, updates, sharing, settings, recordings, tests, and deletion. Client-supplied owner IDs are never authoritative.
 
-```java
-    @PostMapping(value = "/tenant-admins", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    @ResponseStatus(HttpStatus.CREATED)
-    public Mono<ApiResponse<TenantUser>> createTenantAdmin(
-            @RequestPart("email") org.springframework.http.codec.multipart.FormFieldPart emailPart,
-            @RequestPart("phone") org.springframework.http.codec.multipart.FormFieldPart phonePart,
-            @RequestPart("companyName") org.springframework.http.codec.multipart.FormFieldPart companyNamePart,
-            @RequestPart("file") org.springframework.http.codec.multipart.FilePart filePart) {
-        
-        String email = emailPart.value();
-        String phone = phonePart.value();
-        String companyName = companyNamePart.value();
+Recruiter features include:
 
-        return tenantUserRepository.existsByEmail(email)
-                .flatMap(exists -> {
-                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
-                    String tenantId = UUID.randomUUID().toString();
-                    String originalFilename = filePart.filename();
-                    String extension = originalFilename.contains(".") ? originalFilename.substring(originalFilename.lastIndexOf(".")) : "";
-                    
-                    return localStorageService.saveLogo(tenantId, filePart, extension)
-                            .flatMap(logoKey -> {
-                                String resetToken = jwtService.generateToken(tenantId, email, "ONBOARDING");
-                                TenantUser user = TenantUser.builder()
-                                        .id(tenantId)
-                                        .email(email)
-                                        .phone(phone)
-                                        .companyName(companyName)
-                                        .companyLogoKey(logoKey)
-                                        .role(UserRole.TENANT_ADMIN)
-                                        .emailVerified(false)
-                                        .createdAt(LocalDateTime.now())
-                                        .updatedAt(LocalDateTime.now())
-                                        .build();
-                                return tenantUserRepository.save(user)
-                                        .flatMap(saved -> otpService.sendTenantOnboardingEmail(email, resetToken).thenReturn(saved));
-                            });
-                })
-                .map(saved -> {
-                    saved.setPasswordHash(null);
-                    return ApiResponse.success("Tenant Admin created successfully", saved);
-                });
-    }
-```
-*   `@PostMapping(value = "/tenant-admins", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)`: Configures a POST mapping for `/api/admin/tenant-admins` accepting `multipart/form-data` requests.
-*   `@RequestPart(...) FormFieldPart`: Ingests standard textual form fields (`emailPart`, `phonePart`, `companyNamePart`) as reactive parts.
-*   `@RequestPart("file") FilePart`: Extracts the uploaded company logo binary file part.
-*   `emailPart.value()`: Resolves the underlying string values from form fields synchronously.
-*   `tenantUserRepository.existsByEmail(email)`: Validates that the email has not already been registered to another tenant administrator.
-*   `ApiException.conflict("Email already registered")`: Aborts with HTTP 409 Conflict if email is not unique.
-*   `originalFilename.substring(originalFilename.lastIndexOf("."))`: Safely extracts file extension to preserve it on the storage server.
-*   `localStorageService.saveLogo(tenantId, filePart, extension)`: Saves the image stream to disk/S3 under key path `logos/{tenantId}{extension}`.
-*   `jwtService.generateToken(tenantId, email, "ONBOARDING")`: Creates a JWT reset token containing the onboarding target role constraint.
-*   `TenantUser.builder()`: Builds a `TenantUser` record setting default properties (verified: false, role: TENANT_ADMIN).
-*   `tenantUserRepository.save(user)`: Commits the new user to MongoDB.
-*   `otpService.sendTenantOnboardingEmail(email, resetToken)`: Sends an email link containing the onboarding token.
-*   `saved.setPasswordHash(null)`: Ensures the password hash is excluded from the HTTP API response.
+- Manual and AI-assisted project creation.
+- ZIP upload, file tree/content editing, and Docker image build.
+- Test-case configuration.
+- Project metadata and duration (`estimatedMinutes`).
+- Candidate invitation/revocation through `ProjectAccess`.
+- Per-candidate AI and recording policy.
+- Recording/review and interview communication foundations.
 
----
+## Candidate Invitation
 
-## 2. `RecruiterController.java`
+The recruiter UI sends one normalized candidate email per Enter/`+` action. The list-shaped share request remains contract-compatible, and `ProjectService` trims, lowercases, and deduplicates all entries before processing.
 
-Handles all operations for recruiters managing their private projects and candidates.
+A new active `ProjectAccess` is persisted as `PENDING` before the blocking mail operation. Successful delivery sets `INVITED` and `invitationSentAt`; a thrown mail error persists `DELIVERY_FAILED`, returns safe dependency feedback, and leaves the same row available for retry. Email bodies are never logged and delivery exceptions are never swallowed as success.
 
-```java
-@RestController
-@RequestMapping("/api/recruiter")
-@RequiredArgsConstructor
-@Slf4j
-@SecurityRequirement(name = "Bearer Authentication")
-public class RecruiterController {
-    private final com.mutex.ai.service.LlmModelFetchService llmModelFetchService;
-    private final ProjectService projectService;
-    private final ProjectGeneratorService projectGeneratorService;
-    private final ScreenRecordingService screenRecordingService;
-    private final com.mutex.config.LocalStorageService localStorageService;
-    private final com.mutex.terminal.service.DockerTerminalService dockerTerminalService;
-    private final com.mutex.terminal.handler.TerminalWebSocketHandler terminalWebSocketHandler;
-    private final com.mutex.project.repository.ProjectSessionRepository projectSessionRepository;
-    private final com.mutex.terminal.repository.TerminalSessionRepository terminalSessionRepository;
-```
-*   `llmModelFetchService`: Injects the service responsible for querying LLM models.
-*   `projectService`: Injects the service that provides CRUD operations on projects.
-*   `projectGeneratorService`: Injects the service that handles automated AI project templates generation.
-*   `screenRecordingService`: Injects the service managing candidate recording tracking.
-*   `localStorageService`: Injects the service handling storage tasks (ZIP/recording chunks).
-*   `dockerTerminalService`: Injects the service controlling docker container environment synchronizations.
-*   `terminalWebSocketHandler`: Injects the handler used to push file tree refresh commands over websockets.
-*   `projectSessionRepository`: Injects the MongoDB repository tracking active candidate exams.
-*   `terminalSessionRepository`: Injects the repository for terminal connection state management.
+Invitation and account-onboarding messages use one responsive
+HTML/plain-text layout. Their company name, allowlisted accent color, logo, and
+subdomain link are derived from the same canonical `tenant_settings` row as
+the target account/project. Raster logos are attached inline from private R2;
+the narrow public-logo API is only the safe fallback for formats or sizes that
+cannot be embedded. The candidate or account-creation payload cannot override
+branding or the link host.
 
+Each delivery generates a new 32-byte base64url invitation token and saves only its SHA-256 hash on the access row before email is sent. The email link is `/interview/{token}` and uniquely maps to that candidate/project. Retry rotates the token/hash; recruiter responses never expose either raw token or hash.
 
-```java
-    @PostMapping("/llm/models/fetch")
-    @Operation(summary = "Fetch available models from LLM provider")
-    public Mono<ApiResponse<List<com.mutex.recruiter.dto.LlmModelDto>>> fetchModels(@RequestBody com.mutex.recruiter.dto.FetchModelsRequest request) {
-        return llmModelFetchService.fetchModels(request.getProvider(), request.getApiKey(), request.getEndpoint())
-                .map(ApiResponse::success);
-    }
-```
-*   `fetchModels()`: Fetches dynamically supported models directly from the selected LLM provider.
-*   `llmModelFetchService.fetchModels(...)`: Queries provider-specific metadata endpoints using the recruiter's supplied API credentials and returns model identifiers with context lengths.
+Unjoined access rows created before this token contract have no hash and are returned as `LINK_UPDATE_REQUIRED`. The recruiter must explicitly choose `Send secure link`; the normal share mutation upgrades the row, while access-list reads remain side-effect free.
 
-```java
-    @PostMapping("/projects/generate")
-    @Operation(summary = "Generate a project using AI based on description")
-    public Mono<ApiResponse<Project>> generateProject(
-            @RequestBody Map<String, String> request,
-            Authentication authentication) {
-        String description = request.get("description");
-        String dockerImage = request.get("dockerImage");
-        String difficulty = request.get("difficulty");
-        String category = request.get("category");
-        String language = request.get("language");
-        String apiKey = request.get("apiKey");
-        String model = request.get("model");
-        return projectGeneratorService.generateProject(description, dockerImage, difficulty, category, language, false, authentication.getName(), apiKey, model)
-                .map(ApiResponse::success);
-    }
-```
-*   `generateProject()`: AI generation route. Maps incoming challenge descriptions and options.
-*   `apiKey` & `model`: Optional inputs to customize the LLM client that generates the project template.
-*   `projectGeneratorService.generateProject(...)`: Generates boilerplate, tests, and configurations, passing `isPublic=false` and `ownerId=authentication.getName()` to guarantee ownership scopes are locked to this recruiter.
+An existing active secure Invited or Joined access row is idempotent: sharing it again does not send another email, clear OTP verification, reset `startedAt`, or change a running deadline. The unjoined pre-token state above is the explicit migration exception. A previously failed delivery can be retried. A revoked candidate receives a new invitation-scoped active record.
 
-```java
-    @GetMapping("/projects")
-    public Mono<ApiResponse<List<Project>>> getProjects(Authentication authentication) {
-        return projectService.getProjects(false, authentication.getName())
-                .collectList()
-                .map(ApiResponse::success);
-    }
-```
-*   `getProjects()`: Uses `authentication.getName()` (the Recruiter's ID) to only fetch their personal projects.
+Both share and access-list responses use sanitized `ProjectAccessResponse` rows with `SENDING`, `INVITED`, `JOINED`, `COMPLETED`, `EXPIRED`, `DELIVERY_FAILED`, `LINK_UPDATE_REQUIRED`, or `REVOKED` plus applicable invited, joined, and completed timestamps. Ordinary Submit keeps `JOINED`; `COMPLETED` means explicit Finish Test or timer-zero completion, and `EXPIRED` means an elapsed attempt whose browser did not complete the timeout call. `completedAt` is terminal completion time. The response also exposes latest ordinary-submission time, passed/total tests, and elapsed seconds for the recruiter Results tab. Active access lists are newest-first and remain the frontend refresh source of truth.
 
-*(The standard CRUD endpoints—`createProject`, `getProject`, `updateProject`, `deleteProject`—all follow this exact pattern of passing `authentication.getName()` down to `ProjectService` for IDOR protection.)*
+### Candidate access and Results response
 
-```java
-    @PostMapping(value = "/projects/{projectId}/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Mono<ApiResponse<Map<String, String>>> uploadProjectFiles(
-            @PathVariable String projectId,
-            @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
-            Authentication authentication) {
-        return projectService.getProjectById(projectId, false, authentication.getName())
-                .flatMap(project -> localStorageService.saveProjectZip(projectId, file)
-                        .flatMap(key ->
-                                projectService.getProjectById(projectId, false, authentication.getName())
-                                        .flatMap(existing -> {
-                                            existing.setProjectS3Key(key);
-                                            return projectService.saveProject(existing);
-                                        })
-                                        .flatMap(savedProject ->
-                                                projectSessionRepository.findByProjectIdAndStatus(projectId, "ACTIVE")
-                                                        .flatMap(session -> {
-                                                            session.setProjectS3Key(key);
-                                                            return projectSessionRepository.save(session)
-                                                                    .then(terminalSessionRepository.findFirstBySessionIdAndStatusOrderByCreatedAtDesc(session.getId(), "RUNNING"))
-                                                                    .flatMap(ts -> dockerTerminalService.extractS3ZipToContainer(ts.getContainerId(), key));
-                                                        })
-                                                        .collectList()
-                                        )
-                                        .thenReturn(ApiResponse.success("Files uploaded", Map.of("key", key)))
-                        )
-                );
-    }
-```
-*   `uploadProjectFiles()`: This has incredibly complex background synchronization logic.
-*   1. Verifies that the recruiter has ownership/access to the project by querying `projectService.getProjectById` prior to writing any data.
-*   2. Saves the uploaded ZIP file using `localStorageService.saveProjectZip()`.
-*   3. Re-fetches the project entity and updates the `projectS3Key` field.
-*   4. Queries all **Active Candidate Sessions** currently taking this test (`findByProjectIdAndStatus(..., "ACTIVE")`).
-*   5. Pushes the new ZIP directly into their running Docker containers using `dockerTerminalService.extractS3ZipToContainer()`. This allows live updates to candidate exams without restarting their environments!
+Recruiter ownership is checked before either access read:
 
-```java
-    @PutMapping("/projects/{projectId}/files")
-    public Mono<ApiResponse<Void>> updateProjectFile(
-            @PathVariable String projectId,
-            @RequestParam String path,
-            @Valid @RequestBody com.mutex.project.dto.FileContentRequest request,
-            Authentication authentication) {
-        String key = "projects/" + projectId + ".zip";
-        return localStorageService.updateFileInZip(key, path, request.content())
-                .then(dockerTerminalService.syncFileUpdate(projectId, path, request.content()))
-                .then(Mono.fromRunnable(() -> {
-                    terminalWebSocketHandler.broadcastToProject(projectId, "{\"type\": \"refresh_files\"}");
-                }))
-                .thenReturn(ApiResponse.success("File updated and synced", null));
-    }
-```
-*   `updateProjectFile()`: Modifies a single file inside the ZIP archive.
-*   `@PathVariable String projectId`: Extracts the project identifier.
-*   `@RequestParam String path`: Extracts the relative path of the file to modify.
-*   `@RequestBody FileContentRequest request`: Wraps the new string contents of the target file.
-*   `localStorageService.updateFileInZip(...)`: Persists the updated content into the static project template ZIP file.
-*   `syncFileUpdate()`: Injects this specific file change directly into all running candidate Docker containers.
-*   `terminalWebSocketHandler.broadcastToProject()`: Sends a WebSocket event to all candidates taking the test, forcing their browser IDEs to refresh the file tree.
+| Endpoint | Response |
+|---|---|
+| `GET /api/recruiter/projects/{projectId}/access` | Paginated `ProjectAccessResponse` rows |
+| `GET /api/recruiter/projects/{projectId}/access/{email}` | One sanitized `ProjectAccessResponse` |
 
+The response contract is:
 
-```java
-    @PostMapping("/projects/{projectId}/share")
-    public Mono<ApiResponse<Void>> shareProject(
-            @PathVariable String projectId,
-            @Valid @RequestBody ShareProjectRequest request,
-            Authentication authentication) {
-        return projectService.shareProject(projectId, request, authentication.getName())
-                .thenReturn(ApiResponse.successMessage("Project shared successfully"));
-    }
-```
-*   `shareProject()`: Delegates to service to create `ProjectAccess` records and send SMTP invitation emails.
-*   `@PathVariable String projectId`: Extracts the project identifier to share.
-*   `@RequestBody ShareProjectRequest request`: Maps the target emails list and expiration configuration.
-*   `projectService.shareProject(...)`: Persists project access metadata and fires invitations.
+| Field | Source and meaning |
+|---|---|
+| `id` | Active `ProjectAccess.id` |
+| `userEmail` | Normalized invited candidate email |
+| `status` | Product state resolved by the backend |
+| `active` | Sanitized invitation active flag |
+| `grantedAt` / `invitedAt` | Invitation creation/delivery timing |
+| `joinedAt` | `ProjectAccess.startedAt` |
+| `completedAt` | Newest terminal `ProjectSession.submittedAt` for the exact invitation start |
+| `sessionStatus` | Effective persisted/current session state |
+| `screenLive` | Current in-process authorized sender presence |
+| `lastAccessedAt` | Invitation access metadata |
+| `lastSubmissionAt` | Newest ordinary Submit time |
+| `lastSubmissionPassedTests` | Passed tests from that latest Submit |
+| `lastSubmissionTotalTests` | Total tests from that latest Submit |
+| `lastSubmissionElapsedSeconds` | Server seconds from test start to that latest Submit |
 
-```java
-    @PutMapping("/projects/{projectId}/access/{email}/revoke")
-    public Mono<ApiResponse<Void>> revokeAccess(
-            @PathVariable String projectId,
-            @PathVariable String email,
-            Authentication authentication) {
-        return projectService.revokeAccess(projectId, email, authentication.getName())
-                .thenReturn(ApiResponse.successMessage("Access revoked successfully"));
-    }
-```
-*   `revokeAccess()`: Blocks a candidate from taking the test by setting `active=0` on their `ProjectAccess` record.
-*   `@PathVariable String email`: Candidate email whose access is to be revoked.
-*   `projectService.revokeAccess(...)`: Saves the revoked state and revokes any active tokens.
+The Results tab uses candidate email as the identity. The backend does not
+invent or expose a candidate display name because invite/session persistence
+contains the normalized email, not a candidate account profile.
 
-```java
-    @PostMapping("/projects/{projectId}/settings/llm/{email}")
-    public Mono<ApiResponse<UserLLMSettings>> updateLLMSettings(
-            @PathVariable String projectId,
-            @PathVariable String email,
-            @Valid @RequestBody LLMSettingsRequest request,
-            Authentication authentication) {
-        return projectService.saveLLMSettings(projectId, email, request, authentication.getName())
-                .map(ApiResponse::success);
-    }
-```
-*   `updateLLMSettings()`: Allows recruiters to customize how strict the AI Copilot is for a specific candidate.
-*   `@PathVariable String projectId`: Project identifier.
-*   `@PathVariable String email`: Candidate email address.
-*   `@RequestBody LLMSettingsRequest request`: Configured constraints (disable copilot, disable copy-paste, limit requests).
+The session lookup is scoped by tenant, project, candidate email,
+`ProjectAccess.startedAt`, and `active == 1`, then bounded to 100 legacy rows.
+The controller resolves lifecycle and results independently:
 
-
-```java
-    @GetMapping("/recordings/upload-url")
-    public Mono<ApiResponse<Map<String, String>>> generateUploadUrl(
-            @RequestParam String projectId,
-            @RequestParam String userEmail,
-            @RequestParam String chunkId,
-            Authentication authentication) {
-        return screenRecordingService.generateUploadUrl(projectId, userEmail, chunkId)
-                .map(ApiResponse::success);
-    }
-```
-*   `generateUploadUrl()`: The frontend browser hits this to figure out where to upload its next 5-second WebM screen recording chunk.
-*   `@RequestParam String projectId`: Project ID parameter.
-*   `@RequestParam String userEmail`: Candidate email address parameter.
-*   `@RequestParam String chunkId`: Monotonically increasing sequence chunk ID.
-
-
-```java
-    @PostMapping(value = "/recordings/upload", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Mono<ApiResponse<Map<String, String>>> uploadRecordingChunk(
-            @RequestParam String projectId,
-            @RequestParam String userEmail,
-            @RequestParam String chunkId,
-            @RequestPart("file") org.springframework.http.codec.multipart.FilePart file,
-            Authentication authentication) {
-        long size = file.headers().getContentLength();
-        return localStorageService.saveRecordingChunk(projectId, userEmail, chunkId, file)
-                .flatMap(recordingS3Key -> screenRecordingService.saveChunkMetadata(projectId, userEmail, recordingS3Key, size > 0 ? size : 0)
-                        .thenReturn(ApiResponse.success("Chunk uploaded", Map.of("recordingS3Key", recordingS3Key))));
-    }
-```
-*   `uploadRecordingChunk()`: Receives a 5-second video blob, saves it to storage, and appends the metadata to the `ScreenRecording` tracking document in MongoDB. Note that ownership validation (`getProjectById` requiring Recruiter access) was removed so candidates can upload their chunks directly.
-*   `@RequestPart("file") FilePart file`: The binary file part mapping the video chunk payload.
-*   `localStorageService.saveRecordingChunk(...)`: Saves the WebM chunk locally.
-*   `screenRecordingService.saveChunkMetadata(...)`: Commits/appends chunk tracking data reactively.
-
-
-```java
-    @GetMapping("/recordings/view")
-    public Mono<org.springframework.http.ResponseEntity<org.springframework.core.io.Resource>> viewRecording(@RequestParam String key) {
-        java.io.File file = localStorageService.getRecordingFile(key);
-        org.springframework.core.io.Resource resource = new org.springframework.core.io.FileSystemResource(file);
-        return Mono.just(
-                org.springframework.http.ResponseEntity.ok()
-                        .contentType(org.springframework.http.MediaType.parseMediaType("video/webm"))
-                        .header("Accept-Ranges", "bytes")
-                        .body(resource)
-        );
-    }
-```
-*   `viewRecording()`: Allows the recruiter to stream the video chunk back to their dashboard. It explicitly sets `Accept-Ranges: bytes` so the browser's video player can seek and buffer properly.
-
----
-
-## 3. `ScreenRecordingService.java`
-
-Handles the logic of tracking video chunks for candidate screen recordings.
-
-```java
-@Service
-@RequiredArgsConstructor
-@Slf4j
-public class ScreenRecordingService {
-    private final ScreenRecordingRepository screenRecordingRepository;
-    private final ProjectRepository projectRepository;
+```text
+completedAt = maximum non-null submittedAt
+latest result = row with maximum non-null lastSubmissionAt
+sessionStatus = ACTIVE when any unexpired ACTIVE row exists,
+                otherwise the newest row's ended state
+screenLive = current authorized screen-sender registry state
 ```
 
-```java
-    public Mono<Map<String, String>> generateUploadUrl(String projectId, String userEmail, String chunkId) {
-        String safeEmail = userEmail.replace("@", "_at_").replace(".", "_");
-        String recordingS3Key = "recordings/" + projectId + "/" + safeEmail + "/" + chunkId + ".webm";
-        String url = "/api/recruiter/recordings/upload?projectId=" + projectId
-                + "&userEmail=" + userEmail + "&chunkId=" + chunkId;
-        return Mono.just(Map.of("uploadUrl", url, "recordingS3Key", recordingS3Key));
-    }
-```
-*   `generateUploadUrl()`: Constructs a structured storage path for the chunks so they don't overwrite each other.
+This separation prevents an ordinary Submit from making the candidate appear
+completed or forcing the recruiter out of live review.
 
-```java
-    public Mono<Void> saveChunkMetadata(String projectId, String userEmail, String recordingS3Key, long chunkSizeBytes) {
-        return projectRepository.findById(projectId)
-                .switchIfEmpty(Mono.error(ApiException.notFound("Project not found")))
-                .flatMap(project -> {
-                    String recruiterId = project.getOwnerId();
-                    return screenRecordingRepository.findByRecruiterProjectIdAndUserEmailAndStatus(projectId, userEmail, "RECORDING")
-                            .switchIfEmpty(Mono.defer(() -> {
-                                ScreenRecording recording = ScreenRecording.builder()
-                                        .id(UUID.randomUUID().toString())
-                                        .recruiterId(recruiterId)
-                                        .recruiterProjectId(projectId)
-                                        .userEmail(userEmail)
-                                        .s3ChunkKeys(new ArrayList<>())
-                                        .totalSizeBytes(0L)
-                                        .startedAt(LocalDateTime.now())
-                                        .status("RECORDING")
-                                        .build();
-                                return screenRecordingRepository.save(recording);
-                            }))
-                            .flatMap(recording -> {
-                                List<String> keys = recording.getS3ChunkKeys() != null ? new ArrayList<>(recording.getS3ChunkKeys()) : new ArrayList<>();
-                                if (!keys.contains(recordingS3Key)) keys.add(recordingS3Key);
-                                recording.setS3ChunkKeys(keys);
-                                recording.setTotalSizeBytes(recording.getTotalSizeBytes() + chunkSizeBytes);
-                                return screenRecordingRepository.save(recording);
-                            });
-                }).then();
-    }
-```
-*   `saveChunkMetadata()`: 
-*   1. Finds the project to fetch the Recruiter's ID.
-*   2. Looks for an active `RECORDING` document in Mongo. If it doesn't exist, it creates it.
-*   3. Appends the new `recordingS3Key` to an array list in the document. This array maintains the chronological order of chunks.
-*   4. Keeps a running total of the file sizes.
+Example sanitized row:
 
-```java
-    public Mono<ScreenRecording> completeRecording(String projectId, String userEmail) {
-        return screenRecordingRepository
-                .findByRecruiterProjectIdAndUserEmailAndStatus(projectId, userEmail, "RECORDING")
-                .switchIfEmpty(Mono.error(ApiException.notFound("Active recording not found")))
-                .flatMap(recording -> {
-                    recording.setStatus("COMPLETED");
-                    recording.setCompletedAt(LocalDateTime.now());
-                    if (recording.getStartedAt() != null) {
-                        recording.setDurationSeconds(
-                                java.time.Duration.between(recording.getStartedAt(), recording.getCompletedAt()).getSeconds()
-                        );
-                    }
-                    return screenRecordingRepository.save(recording);
-                });
-    }
-```
-*   `completeRecording()`: Called when the candidate hits "Submit Exam". It calculates the exact `Duration` based on timestamps, marks it `COMPLETED`, and saves it so the recruiter can now view it.
-
-```java
-    public reactor.core.publisher.Flux<String> getCandidatesWithCompletedRecordings(String projectId, String recruiterId) {
-        return screenRecordingRepository
-                .findByRecruiterIdAndRecruiterProjectIdAndStatus(recruiterId, projectId, "COMPLETED")
-                .map(ScreenRecording::getUserEmail)
-                .distinct();
-    }
-```
-*   `getCandidatesWithCompletedRecordings()`: Returns a deduplicated stream of candidate emails who have finished their exams for a specific project.
-
----
-
-## 4. `TenantAdminController.java`
-
-Handles operations for Tenant Admins managing their own recruiters and their onboarding flow.
-
-```java
-@RestController
-@RequestMapping("/api/tenant-admin")
-@RequiredArgsConstructor
-@Slf4j
-public class TenantAdminController {
-    private final TenantUserRepository tenantUserRepository;
-    private final RecruiterUserRepository recruiterUserRepository;
-    private final PasswordEncoder passwordEncoder;
-    private final JwtService jwtService;
-    private final OtpService otpService;
-```
-*   `@RestController`: Registers this class as a Spring REST controller.
-*   `@RequestMapping("/api/tenant-admin")`: Configures base path routing.
-*   `tenantUserRepository`: Handles query/modification of tenant profiles.
-*   `recruiterUserRepository`: Manages recruiters belonging to the organization.
-*   `passwordEncoder`: Hashes password credentials before storage.
-*   `jwtService` & `otpService`: Handles onboarding token verification and mail dispatch.
-
-```java
-    @GetMapping("/me")
-    public Mono<ApiResponse<TenantUser>> getProfile(Authentication auth) {
-        return tenantUserRepository.findById(auth.getName())
-                .switchIfEmpty(Mono.error(ApiException.notFound("Tenant Admin not found")))
-                .map(user -> {
-                    user.setPasswordHash(null);
-                    return ApiResponse.success("ok", user);
-                });
-    }
-```
-*   `getProfile()`: Retrieves profile details of the currently authenticated tenant admin.
-*   `auth.getName()`: Returns the unique identifier mapped to the JWT subject.
-*   `switchIfEmpty(...)`: Raises HTTP 404 if the user is missing from MongoDB.
-*   `user.setPasswordHash(null)`: Strips sensitive password strings before sending to clients.
-
-```java
-    @GetMapping("/recruiters")
-    public Flux<RecruiterUser> listRecruiters(Authentication auth) {
-        return recruiterUserRepository.findByTenantId(auth.getName())
-                .map(r -> {
-                    r.setPasswordHash(null);
-                    return r;
-                });
-    }
-```
-*   `listRecruiters()`: Lists all recruiters hired under this organization.
-*   `findByTenantId(auth.getName())`: Filters recruiters by matching their `tenantId` to the active tenant administrator's user ID.
-*   `r.setPasswordHash(null)`: Obfuscates passwords from the response list.
-
-```java
-    @PostMapping("/recruiters")
-    @ResponseStatus(HttpStatus.CREATED)
-    public Mono<ApiResponse<RecruiterUser>> createRecruiter(
-            @RequestBody CreateRecruiterRequest req,
-            Authentication auth) {
-        return tenantUserRepository.findById(auth.getName())
-                .switchIfEmpty(Mono.error(ApiException.unauthorized("Not a tenant admin")))
-                .flatMap(tenant -> 
-                        recruiterUserRepository.existsByCompanyEmail(req.companyEmail())
-                                .flatMap(exists -> {
-                                    if (exists) return Mono.error(ApiException.conflict("Email already registered"));
-                                    RecruiterUser r = RecruiterUser.builder()
-                                            .id(UUID.randomUUID().toString())
-                                            .name(req.name())
-                                            .companyEmail(req.companyEmail())
-                                            .passwordHash(passwordEncoder.encode(req.password()))
-                                            .companyName(tenant.getCompanyName())
-                                            .tenantId(tenant.getId())
-                                            .role(UserRole.RECRUITER)
-                                            .emailVerified(true)
-                                            .createdAt(LocalDateTime.now())
-                                            .updatedAt(LocalDateTime.now())
-                                            .build();
-                                    return recruiterUserRepository.save(r);
-                                })
-                )
-                .map(saved -> {
-                    saved.setPasswordHash(null);
-                    return ApiResponse.success("Recruiter created", saved);
-                });
-    }
-```
-*   `createRecruiter(...)`: Commits a new recruiter to the tenant admin's team.
-*   `tenantUserRepository.findById(...)`: Verifies that the creator actually has an active tenant admin profile.
-*   `existsByCompanyEmail(...)`: Confirms that the recruiter's company email is unique.
-*   `passwordEncoder.encode(req.password())`: Encrypts the recruiter's initial password.
-*   `tenant.getCompanyName()` and `tenant.getId()`: Copies the parent tenant's parameters to establish the entity link.
-*   `role(UserRole.RECRUITER)`: Formally sets the user's role.
-*   `emailVerified(true)`: Marks the account verified by default.
-
-```java
-    @DeleteMapping("/recruiters/{id}")
-    public Mono<ApiResponse<Void>> deleteRecruiter(@PathVariable String id, Authentication auth) {
-        return recruiterUserRepository.findById(id)
-                .flatMap(r -> {
-                    if (!auth.getName().equals(r.getTenantId())) {
-                        return Mono.error(ApiException.forbidden("Not your recruiter"));
-                    }
-                    r.setActive(0);
-                    r.setCompanyEmail(r.getCompanyEmail() + "_deleted_" + System.currentTimeMillis());
-                    return recruiterUserRepository.save(r);
-                })
-                .thenReturn(ApiResponse.success("Recruiter removed", null));
-    }
-```
-*   `deleteRecruiter(...)`: Soft-deletes a recruiter under the tenant admin's organization.
-*   `!auth.getName().equals(r.getTenantId())`: **Security Guardrail.** Ensures tenant admins can only delete their own recruiters.
-*   `r.setActive(0)`: Changes the active state.
-*   `r.setCompanyEmail(...)`: Appends a deleted flag and timestamp to release the email string.
-
-```java
-    @PostMapping("/public/onboard")
-    public Mono<ApiResponse<String>> onboard(@RequestBody OnboardRequest req) {
-        if (!jwtService.isValid(req.token())) {
-            return Mono.error(ApiException.badRequest("Invalid or expired token"));
-        }
-        
-        String userId = jwtService.getUserId(req.token());
-        String role = jwtService.getRole(req.token());
-        
-        if (!"ONBOARDING".equals(role)) {
-            return Mono.error(ApiException.badRequest("Invalid token purpose"));
-        }
-
-        return tenantUserRepository.findById(userId)
-                .switchIfEmpty(Mono.error(ApiException.badRequest("User not found")))
-                .flatMap(user -> {
-                    user.setPasswordHash(passwordEncoder.encode(req.password()));
-                    user.setEmailVerified(true);
-                    return tenantUserRepository.save(user);
-                })
-                .map(saved -> ApiResponse.success("Password set successfully. You can now login.", "ok"));
-    }
+```json
+{
+  "id": "access-id",
+  "userEmail": "candidate@example.invalid",
+  "status": "JOINED",
+  "active": true,
+  "joinedAt": "2026-07-31T10:00:00",
+  "completedAt": null,
+  "sessionStatus": "ACTIVE",
+  "screenLive": true,
+  "lastSubmissionAt": "2026-07-31T10:24:00",
+  "lastSubmissionPassedTests": 7,
+  "lastSubmissionTotalTests": 8,
+  "lastSubmissionElapsedSeconds": 1440
 }
 ```
-*   `onboard(...)`: Public onboarding step.
-*   `jwtService.isValid(req.token())`: Validates token integrity.
-*   `jwtService.getUserId(...)` and `jwtService.getRole(...)`: Decodes the token subject and role constraint.
-*   `"ONBOARDING".equals(role)`: **Security Guardrail.** Enforces that only token scopes intended for onboarding are accepted.
-*   `user.setPasswordHash(...)`: Encrypts the user's password.
-*   `user.setEmailVerified(true)`: Formally verifies the tenant's email address.
-*   `tenantUserRepository.save(user)`: Saves the tenant user back to the database.
 
+A later Submit replaces the four `lastSubmission*` values. Finish Test later
+sets terminal `completedAt` without deleting those latest result metrics.
+
+Legacy databases can contain more than one active access row for the same
+project and normalized candidate email. Singular authorization reads select
+the newest active row by querying an ordered multi-row stream and taking its
+first element; they never use Mongo's uniqueness-enforcing `one()` operator.
+Candidate lists expose that email once, and revoke deactivates every matching
+active row. This prevents old duplicates from breaking
+recording/live/session endpoints with a non-unique-result exception while new
+invitations remain idempotent.
+
+## Candidate Submit, Finish, and Deadline Lifecycle
+
+Candidate mutations are not recruiter endpoints, but their outcome drives the
+recruiter Candidates and Results tabs:
+
+| Candidate endpoint | Backend action | Recruiter projection |
+|---|---|---|
+| `POST /api/candidate/projects/{sessionId}/submit` | Runs tests, stores latest metrics, leaves `ACTIVE` | Status stays `JOINED`; Results update |
+| `POST /api/candidate/projects/{sessionId}/finish` | Stops runtime, stores `COMPLETED` and actual finish time | Status becomes `COMPLETED`; `completedAt` appears |
+| `POST /api/candidate/projects/{sessionId}/timeout` | Finalizes recording/runtime and stores terminal deadline completion | Status becomes `COMPLETED`; `completedAt=expiresAt` |
+| Scheduled elapsed fallback | Atomically stores `EXPIRED` | Status becomes `EXPIRED` |
+
+Finish Test and timeout preserve the latest ordinary-submission metrics. A
+candidate can therefore finish after a final code review without submitting a
+second time; Results continue to show the most recent executed suite.
+
+A future-deadline legacy `SUBMITTED` row from the previous Submit behavior is
+normalizable to `ACTIVE`. This compatibility repair does not apply to
+`COMPLETED`, an elapsed deadline, or a different invitation start.
+
+Sharing requires `indexingStatus == COMPLETED`, positive `indexedChunkCount`, and a usable current-model document in MongoDB `project_embeddings`. A project with a starter archive additionally requires `imageStatus == READY` and a non-empty published `currentImageId`; READY text without its immutable mapping does not satisfy the backend share boundary. `ProjectService.shareProject` re-verifies index/runtime preparation before access creation. The recruiter frontend disables candidate input until local readiness and keeps one sticky project-setup bar visible through indexing and runtime publication.
+
+`POST /api/recruiter/projects/draft` is the New Challenge entry point. It
+immediately stores an owner-scoped `DRAFT` named `Untitled Challenge` and
+returns the project ID before the wizard is shown. The frontend then uses
+debounced, serialized `PUT /api/recruiter/projects/{projectId}` calls while the
+persisted project remains a draft. A refresh, back navigation, upload error, or
+finalization error therefore leaves a listable challenge that the recruiter can
+open and continue. These calls do not index source or prepare Docker; source
+mutations and explicit final Save retain their separate responsibilities.
+
+Every project begins indexing as `NONE` with zero chunks. ZIP upload marks the runtime stale and starts a full background index without invoking Docker. Starter-file update/delete also leaves Docker for final Save and starts the same full MongoDB project-embedding replacement. Dockerfile-path and container-environment changes also mark the runtime stale, while ordinary metadata and LLM-option autosaves preserve an existing READY image. The final-save endpoint persists the complete form and publishes one versioned image without repeating indexing; the former image is retired/removed only after replacement succeeds. Missing starter code, empty/sensitive-only input, a missing system OpenRouter embedding key, or embedding/storage/vector-index failure removes partial project embeddings and sets indexing to `FAILED`, so the challenge cannot be shared until preparation succeeds. Stored vectors carry their embedding-model ID, so vectors from a former provider/model do not satisfy readiness after an embedding-model change.
+
+The candidate flow accepts no candidate email or project input:
+
+1. Start test submits only the opaque token; the backend hashes it, resolves active access, and rejects invalid/revoked/expired links before generating or emailing an OTP to the mapped address.
+2. Token plus OTP repeats validation before consuming the token-hash-scoped code.
+3. Sets `ProjectAccess.startedAt` once.
+4. Creates a candidate project session with a fixed deadline.
+
+The deadline for that invitation is:
+
+```text
+startedAt + Project.estimatedMinutes
+```
+
+Changing the recruiter project duration later does not mutate a session already tied to the same invitation start.
+
+## Deletion
+
+Recruiter project deletion soft-deactivates:
+
+- The project.
+- Candidate access records.
+- Screen-recording records.
+
+Candidate screen recording is upload-driven, not recruiter-view-driven. Once display capture is granted, five-second chunks persist whether or not a recruiter watches. Ordinary Submit leaves recording active; Finish Test or timeout finalizes it before terminal session state. Future-deadline legacy `SUBMITTED` rows normalize to `ACTIVE`, while existing compatibility repair for a future-deadline `EXPIRED` row keeps upload and signalling authorization aligned. Recruiter access rows report effective session status plus `screenLive`; the eye refreshes and gives those live signals priority before completed recording lookup.
+
+At countdown zero, the active candidate browser flushes capture and calls `POST /api/candidate/projects/{sessionId}/timeout`. The backend finalizes any remaining recording, stops/removes the candidate containers, and idempotently completes the attempt at the fixed deadline. An atomic scheduled update runs every 30 seconds and persists `EXPIRED` only as the fallback when the candidate closes the browser or cannot complete that call.
+
+Recording transport and review endpoints remain separate from test Submit:
+
+| Endpoint | Authorized role | Purpose |
+|---|---|---|
+| `POST /api/recruiter/recordings/upload` | Exact scoped `CANDIDATE` | Append/replace one ordered capture segment |
+| `POST /api/recruiter/recordings/complete` | Exact scoped `CANDIDATE` | Assemble the single final WebM and mark recording complete |
+| `GET /api/recruiter/projects/{projectId}/recordings/{email}` | Owning `RECRUITER` | Read newest completed non-empty recording metadata |
+| `GET /api/recruiter/recordings/{recordingId}/content` | Owning `RECRUITER` | Stream the protected final object with range support |
+
+The browser calls recording completion before explicit `/finish`; the finish
+endpoint then owns runtime/session completion. Timeout calls
+`completeRecordingIfPresent` defensively before runtime teardown. Ordinary
+`/submit` invokes neither recording endpoint, so live screen sharing and
+recruiter viewing continue.
+- User LLM-setting records.
+
+Platform-admin account deletion and tenant-scoped recruiter removal use soft-deactivation semantics where implemented.
+
+## Security Requirements
+
+- Admin role does not imply ownership of recruiter project data.
+- Admin role does not grant recruiter-account management; that responsibility belongs to the recruiter’s tenant administrator.
+- Recruiter role is insufficient without exact project ownership.
+- Candidate access is exact email/project, active, OTP verified, current-invitation, and deadline bound.
+- Tenant recruiter operations are tenant scoped.
+- Recruiter branding reads derive the tenant from the authenticated recruiter;
+  no request may select another tenant, and no recruiter branding write
+  contract exists.
+- Password hashes, provider credentials, OTPs, JWTs, storage internals, and container IDs are never returned unnecessarily.
+## Paginated directories
+
+Platform admins, tenants, tenant administrators, tenant recruiters, recruiter
+projects, and project candidate access rows return
+`ApiResponse<PageResponse<T>>`. Query parameters are zero-based `page`, bounded
+`size` (maximum 100), escaped `search`, endpoint-specific filters, and
+allowlisted `sortBy`/`sortDirection`. The count and page query execute in
+Mongo; controllers do not collect complete directories.

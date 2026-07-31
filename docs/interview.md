@@ -1,108 +1,191 @@
-# Java-Level Module Deep Dive: `interview`
+# Candidate–Recruiter Interview Chat
 
-This document provides the exact line-by-line, code-block style explanation of the **Interview** module. This is a highly focused module responsible for storing and retrieving the real-time chat messages sent between a Recruiter and a Candidate during a live coding interview.
+Last reviewed: 2026-07-31
 
-Note: The actual real-time delivery of these messages is handled via WebSockets on the frontend (or via a separate socket namespace). This module serves purely as the persistent history layer (the REST API).
+The interview module persists the project/candidate conversation used during
+an active assessment. It is a REST-backed history and notification service;
+the backend does not trust browser-supplied sender identity or timestamps.
 
----
+## Endpoints
 
-## 1. `InterviewChatController.java`
+| Method and path | Role | Purpose |
+|---|---|---|
+| `GET /api/interview/chat/{projectId}/{candidateEmail}` | `RECRUITER` or `CANDIDATE` | Authorized paginated pair history |
+| `POST /api/interview/chat` | `RECRUITER` or `CANDIDATE` | Save one authorized message |
+| `GET /api/interview/chat/recruiter/notifications?after={instant}` | `RECRUITER` | Bounded cursor feed of candidate-authored messages |
 
-Exposes the HTTP endpoints to fetch and save chat messages.
+Security configuration permits only authenticated recruiter/candidate roles.
+Every operation additionally performs tenant, project, pair, and lifecycle
+authorization.
 
-```java
-@RestController
-@RequestMapping("/api/interview/chat")
-@RequiredArgsConstructor
-public class InterviewChatController {
+## Message Model
 
-    private final InterviewChatRepository chatRepository;
+`InterviewChat` is stored in `interview_chats` with:
+
+- `id`;
+- `active`;
+- `tenantId`;
+- recruiter `projectId`;
+- normalized `candidateEmail`;
+- server-derived `sender` (`RECRUITER` or `CANDIDATE`);
+- trimmed message;
+- server-generated `timestamp`.
+
+The browser cannot choose persisted `active`, tenant, sender, timestamp, or ID
+as authority.
+
+Indexes support:
+
+```text
+tenantId + active + sender + timestamp + _id
+tenantId + projectId + candidateEmail + active + timestamp
 ```
-*   Standard Spring MVC Controller. It bypasses a Service layer entirely and injects the `InterviewChatRepository` directly, as the logic is pure CRUD.
 
-```java
-    @GetMapping("/{projectId}/{candidateEmail}")
-    public Flux<InterviewChat> getChatHistory(
-            @PathVariable String projectId,
-            @PathVariable String candidateEmail) {
-        return chatRepository.findByProjectIdAndCandidateEmailOrderByTimestampAsc(projectId, candidateEmail);
-    }
+The first supports recruiter notification cursor reads; the second supports
+bounded pair history.
+
+## Save Contract
+
+`POST /api/interview/chat` accepts the transport-shaped `InterviewChat`
+payload for compatibility, but `InterviewChatService.saveMessage` rebuilds the
+document after validation.
+
+Required behavior:
+
+1. `projectId` must be nonblank.
+2. Message is trimmed and must contain 1–2,000 characters.
+3. Tenant is taken from authenticated request scope.
+4. Candidate sender email is taken from the authenticated candidate.
+5. Recruiter sender is derived from `ROLE_RECRUITER`.
+6. Timestamp is `Instant.now()` on the server.
+7. The exact project/candidate pair is authorized before persistence.
+
+A candidate cannot use a request-body `candidateEmail` to send into another
+candidate's room. A recruiter may select the target candidate email, but only
+for a project the recruiter owns and for which a candidate access row exists.
+
+## Candidate Authorization
+
+Candidate chat authorization requires:
+
+- candidate JWT scoped to the same tenant and project;
+- normalized authenticated email equal to the chat candidate;
+- newest active `ProjectSession` for tenant/project/candidate;
+- canonical session status `ACTIVE`; and
+- future `expiresAt`.
+
+Ordinary Run and Submit preserve `ACTIVE`, so candidate chat remains available
+after either action. Chat must not return `Candidate chat is no longer active`
+merely because the candidate submitted tests.
+
+Explicit Finish Test, timeout, scheduled expiry, revocation, tenant
+deactivation, or an elapsed deadline blocks new candidate reads/writes as
+appropriate. A future legacy `SUBMITTED` session is normalized through the
+candidate workspace/session flow before chat continues; chat itself does not
+silently reopen arbitrary ended data.
+
+## Recruiter Authorization
+
+Recruiter history/message access requires:
+
+1. Authenticated recruiter tenant.
+2. Active recruiter-owned project matched by tenant and owner ID.
+3. Candidate access existence for the normalized email.
+
+Unauthorized or cross-owner pair reads return a not-found style response so
+the endpoint does not disclose whether another recruiter's project or
+candidate conversation exists.
+
+Recruiter access to persisted history does not require the candidate session
+to remain live. This permits authorized review after Finish Test or deadline
+completion. Live-chat controls in the frontend remain active-session-only.
+
+## Paginated History
+
+History accepts:
+
+```text
+page=0
+size=50
+search=
 ```
-*   `getChatHistory()`: Fetches the entire conversation between a specific recruiter project and a specific candidate.
-*   Returns a `Flux<InterviewChat>`, which streams the list of messages asynchronously. The `OrderByTimestampAsc` in the repository method ensures the chat history is returned in chronological order (oldest to newest).
 
-```java
-    @PostMapping
-    public Mono<InterviewChat> saveMessage(@RequestBody InterviewChat chat) {
-        if (chat.getTimestamp() == null) {
-            chat.setTimestamp(Instant.now());
-        }
-        return chatRepository.save(chat);
-    }
-}
+`PageSpec` validates the page and bounds size to the shared maximum. Mongo
+filters by:
+
+```text
+active=1
+tenantId
+projectId
+normalized candidateEmail
+optional escaped message regex
 ```
-*   `saveMessage()`: Persists a new message. If the frontend forgets to provide a timestamp, the server forcefully injects `Instant.now()` to ensure accurate ordering.
 
----
+The database query requests newest-first timestamp order for pagination. The
+service reverses a descending page before returning it so messages within the
+visible page render chronologically.
 
-## 2. `InterviewChat.java`
+The response is:
 
-The MongoDB document entity representing a single chat bubble.
-
-```java
-@Data
-@Builder
-@NoArgsConstructor
-@AllArgsConstructor
-@Document(collection = "interview_chats")
-public class InterviewChat {
-    @Builder.Default
-    private int active = 1;
+```text
+ApiResponse<PageResponse<InterviewChat>>
 ```
-*   Uses Lombok for boilerplate.
-*   `active = 1`: Standard soft-delete flag used across the Mutex platform.
 
-```java
-    @Id
-    private String id;
+The service never loads the entire conversation into memory.
 
-    private String projectId; // Recruiter's project ID
-    private String candidateEmail;
+## Recruiter Notification Feed
 
-    private Sender sender;
-    private String message;
-    private Instant timestamp;
+The notification endpoint accepts an ISO-8601 `after` cursor. It aggregates:
 
-    public enum Sender {
-        RECRUITER,
-        CANDIDATE
-    }
-}
-```
-*   **Keys**: It uses a composite logical key of `projectId` + `candidateEmail` to tie a chat room to a specific candidate's session.
-*   **Enum**: The `Sender` enum strictly limits the `sender` field to either `RECRUITER` or `CANDIDATE`, which the frontend uses to align chat bubbles (e.g., left vs right).
+1. Active messages in the recruiter tenant.
+2. Candidate-authored messages only.
+3. `timestamp > after`.
+4. Ascending `timestamp`, then `_id`.
+5. Lookup into active projects.
+6. Exact recruiter ownership.
+7. Maximum 100 messages.
 
----
+The caller cannot submit project IDs to widen the feed. Ownership is derived
+from the authenticated recruiter.
 
-## 3. `InterviewChatRepository.java`
+## Relationship to Candidate Completion
 
-The data access layer.
+Chat history is durable evidence and is not deleted by ordinary Submit or
+Finish Test. Lifecycle effects are:
 
-```java
-public interface InterviewChatRepository extends ReactiveMongoRepository<InterviewChat, String> {
-    @Query(value = "{ 'projectId': ?0, 'candidateEmail': ?1, 'active': 1 }", sort = "{ 'timestamp': 1 }")
-    Flux<InterviewChat> findByProjectIdAndCandidateEmailOrderByTimestampAsc(String projectId, String candidateEmail);
-```
-*   Custom `@Query`: This is the engine behind `getChatHistory()`.
-*   It explicitly filters out deleted messages (`'active': 1`).
-*   `sort = "{ 'timestamp': 1 }"`: Instructs the MongoDB engine to sort the results ascending (1) by the `timestamp` field.
+| Event | Candidate can send more | Recruiter can read history | Stored history |
+|---|---|---|---|
+| Run | Yes | Yes | Preserved |
+| Ordinary Submit | Yes | Yes | Preserved |
+| Finish Test | No | Yes | Preserved |
+| Timeout completion | No | Yes | Preserved |
+| Scheduled expiry | No | Yes, while project/access ownership remains | Preserved |
+| Revocation/project deletion | No | Subject to current ownership/active filters | Soft-delete policy applies |
 
-```java
-    @Query("{ '_id': ?0, 'active': 1 }")
-    Mono<InterviewChat> findById(String id);
+## Security and Privacy
 
-    @Query("{ 'active': 1 }")
-    Flux<InterviewChat> findAll();
-}
-```
-*   Overrides the default Spring Data MongoDB methods (`findById`, `findAll`) with custom `@Query` annotations to enforce the soft-delete (`'active': 1`) rule globally.
+- Message bodies are not written to request lifecycle logs.
+- Candidate email is normalized before queries and persistence.
+- Sender and timestamp are server-owned.
+- Pair access is tenant scoped.
+- Search uses escaped patterns.
+- Message size is bounded.
+- Notifications are capped and ownership-filtered in Mongo aggregation.
+- Candidate chat activity never extends `ProjectSession.expiresAt`.
+
+## Verification Expectations
+
+Tests for this module should cover:
+
+- candidate identity mismatch;
+- recruiter wrong-owner access;
+- missing candidate access;
+- ordinary Submit preserving active chat;
+- Finish/timeout/expiry denying new candidate messages;
+- server-derived sender/timestamp;
+- 2,000-character bound;
+- chronological page projection;
+- notification ownership and 100-row cap.
+
+The complete backend suite passed on 2026-07-31 with 260 tests, zero failures,
+errors, or skips.

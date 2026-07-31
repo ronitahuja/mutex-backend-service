@@ -12,9 +12,10 @@ public class LlmApiFactory {
             throw new IllegalArgumentException("API key not configured for this LLM");
         }
 
-        return switch (option.getProvider().toUpperCase()) {
-            case "GEMINI" -> new GeminiApi(option.getApiKey(), webClientBuilder);
-            case "CLAUDE" -> new ClaudeApi(option.getApiKey(), webClientBuilder);
+        return switch (option.getProvider().trim().toUpperCase()) {
+            case "OPENROUTER" -> new OpenRouterApi(option.getApiKey(), webClientBuilder);
+            case "GEMINI", "GOOGLE" -> new GeminiApi(option.getApiKey(), webClientBuilder);
+            case "CLAUDE", "ANTHROPIC" -> new ClaudeApi(option.getApiKey(), webClientBuilder);
             default -> new OpenAiApi(
                     option.getApiKey(),
                     webClientBuilder
@@ -22,4 +23,3 @@ public class LlmApiFactory {
         };
     }
 }
-

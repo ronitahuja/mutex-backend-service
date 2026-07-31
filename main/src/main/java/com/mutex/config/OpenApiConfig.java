@@ -17,7 +17,7 @@ public class OpenApiConfig {
         return new OpenAPI()
                 .info(new Info()
                         .title("Mutex API")
-                        .description("Mutex Vibe Code Practice Platform REST API")
+                        .description("Mutex Technical Interview Platform REST API")
                         .version("1.0.0")
                         .contact(new Contact()
                                 .name("Mutex Team")

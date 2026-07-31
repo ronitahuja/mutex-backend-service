@@ -11,5 +11,6 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class LlmModelDto {
     private String id;
-    private Integer maxTokens;
+    private Integer inputTokenLimit;
+    private Integer outputTokenLimit;
 }

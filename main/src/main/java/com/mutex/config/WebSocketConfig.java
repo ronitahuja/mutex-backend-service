@@ -18,17 +18,21 @@ import java.util.Map;
 public class WebSocketConfig {
     private final TerminalWebSocketHandler terminalWebSocketHandler;
     private final ScreenStreamWebSocketHandler screenStreamWebSocketHandler;
+    private final CorsConfig corsConfig;
 
     @Bean
     public HandlerMapping webSocketHandlerMapping() {
         Map<String, WebSocketHandler> map = new HashMap<>();
         map.put("/ws/terminal/{projectId}", terminalWebSocketHandler);
-        map.put("/ws/screen/**", screenStreamWebSocketHandler);
+        map.put(
+                "/ws/screen/{projectId}/{candidateEmail}",
+                screenStreamWebSocketHandler);
 
         SimpleUrlHandlerMapping mapping = new SimpleUrlHandlerMapping(map, -1);
 
         org.springframework.web.cors.CorsConfiguration corsConfig = new org.springframework.web.cors.CorsConfiguration();
-        corsConfig.addAllowedOriginPattern("*");
+        corsConfig.setAllowedOriginPatterns(
+                this.corsConfig.allowedOriginPatterns());
         corsConfig.addAllowedHeader("*");
         corsConfig.addAllowedMethod("*");
         mapping.setCorsConfigurations(java.util.Collections.singletonMap("*", corsConfig));

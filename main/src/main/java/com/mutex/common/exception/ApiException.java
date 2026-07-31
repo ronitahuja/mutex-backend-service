@@ -40,7 +40,15 @@ public class ApiException extends RuntimeException {
         return new ApiException(message, HttpStatus.CONFLICT);
     }
 
+    public static ApiException gone(String message) {
+        return new ApiException(message, HttpStatus.GONE);
+    }
+
     public static ApiException internalError(String message) {
         return new ApiException(message, HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+
+    public static ApiException badGateway(String message) {
+        return new ApiException(message, HttpStatus.BAD_GATEWAY);
     }
 }

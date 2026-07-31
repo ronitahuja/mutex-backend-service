@@ -9,6 +9,7 @@ import reactor.core.publisher.Mono;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @Slf4j
@@ -22,6 +23,7 @@ public class McpClient implements AutoCloseable {
     private Process process;
     private BufferedReader in;
     private BufferedWriter out;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicInteger messageId = new AtomicInteger(1);
     private final Map<Integer, MonoSinkWithTimeout> pendingRequests = new ConcurrentHashMap<>();
 
@@ -85,7 +87,9 @@ public class McpClient implements AutoCloseable {
                 }
             }
         } catch (IOException e) {
-            log.error("MCP reader thread stopped", e);
+            if (!closed.get()) {
+                log.error("MCP reader thread stopped unexpectedly", e);
+            }
         }
     }
 
@@ -111,6 +115,25 @@ public class McpClient implements AutoCloseable {
         }).timeout(java.time.Duration.ofSeconds(30));
     }
 
+    private Mono<Void> sendNotification(
+            String method,
+            Map<String, Object> params) {
+        return Mono.fromRunnable(() -> {
+            Map<String, Object> notification = new HashMap<>();
+            notification.put("jsonrpc", "2.0");
+            notification.put("method", method);
+            if (params != null) {
+                notification.put("params", params);
+            }
+            try {
+                out.write(objectMapper.writeValueAsString(notification) + "\n");
+                out.flush();
+            } catch (IOException exception) {
+                throw new UncheckedIOException(exception);
+            }
+        });
+    }
+
     private Mono<Void> sendInitializeRequest() {
         Map<String, Object> params = new HashMap<>();
         params.put("protocolVersion", "2024-11-05");
@@ -118,8 +141,7 @@ public class McpClient implements AutoCloseable {
         params.put("clientInfo", Map.of("name", "mutex-backend", "version", "1.0.0"));
 
         return sendRequest("initialize", params)
-                .flatMap(res -> sendRequest("notifications/initialized", null))
-                .then();
+                .then(sendNotification("notifications/initialized", null));
     }
 
     public Mono<List<Map<String, Object>>> listTools() {
@@ -154,6 +176,9 @@ public class McpClient implements AutoCloseable {
 
     @Override
     public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
         if (process != null && process.isAlive()) {
             process.destroy();
         }

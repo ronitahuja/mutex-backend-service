@@ -19,10 +19,20 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ApiException.class)
     public Mono<ResponseEntity<ApiResponse<Object>>> handleApiException(ApiException ex) {
-        log.warn("API Exception: {} - {}", ex.getStatus(), ex.getMessage());
+        if ("CANDIDATE_PROJECT_NOT_READY".equals(ex.getCode())
+                || "TENANT_INACTIVE".equals(ex.getCode())
+                || "CANDIDATE_SESSION_EXPIRED".equals(ex.getCode())
+                || "CANDIDATE_SESSION_SUBMITTED".equals(ex.getCode())
+                || "CANDIDATE_SESSION_COMPLETED".equals(ex.getCode())) {
+            log.debug(
+                    "Expected access gate rejected request: {}",
+                    ex.getCode());
+        } else {
+            log.warn("API Exception: {} - {}", ex.getStatus(), ex.getMessage());
+        }
         return Mono.just(ResponseEntity
                 .status(ex.getStatus())
-                .body(ApiResponse.error(ex.getMessage())));
+                .body(ApiResponse.error(ex.getMessage(), ex.getCode())));
     }
 
     @ExceptionHandler(WebExchangeBindException.class)

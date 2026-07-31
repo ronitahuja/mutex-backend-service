@@ -1,269 +1,332 @@
-# Java-Level Module Deep Dive: `execution`
+# Execution and Candidate Submission
 
-This document provides the exact line-by-line, code-block style explanation of the **Execution** module. This module is the "sandbox judge"—it orchestrates spawning a temporary Docker container, injecting the candidate's code, executing various types of automated test cases against that code, and parsing the results to determine a pass/fail grade.
+Last reviewed: 2026-07-31
 
----
+This document describes the implemented automated-test path, its authorization
+boundary, and how test execution differs from candidate submission and final
+completion.
 
-## 1. `ExecutionController.java`
+## Responsibilities
 
-Exposes the HTTP endpoint that triggers the test evaluation process.
+The execution module evaluates the code currently present in a candidate's
+running workspace. It does not:
 
-```java
-@RestController
-@RequestMapping("/api/execution")
-@RequiredArgsConstructor
-@Slf4j
-@SecurityRequirement(name = "Bearer Authentication")
-@Tag(name = "Execution", description = "Test case execution")
-public class ExecutionController {
-    private final TestCaseExecutionService testCaseExecutionService;
+- create a pristine test container;
+- rebuild or replace the recruiter-prepared image;
+- reset candidate files;
+- stop the interactive workspace after a test run;
+- finalize screen recording;
+- mark the candidate attempt complete; or
+- persist an execution-history collection.
+
+Those boundaries are important. A candidate may run or submit tests repeatedly
+while the fixed deadline is in the future. Only Finish Test or timeout ends the
+attempt.
+
+## Public Candidate Endpoints
+
+Two endpoints invoke `TestCaseExecutionService`, but they have different
+product semantics:
+
+| Endpoint | Controller | Result persistence | Session lifecycle |
+|---|---|---|---|
+| `POST /api/execution/projects/{sessionId}/run` | `ExecutionController` | Returns the current `ExecutionResult`; does not update `lastSubmission*` | Remains `ACTIVE` |
+| `POST /api/candidate/projects/{sessionId}/submit` | `ProjectController` | Returns `ExecutionResult`, then records its passed/total values and submission timing on `ProjectSession` | Remains `ACTIVE` |
+
+Both endpoints require `ROLE_CANDIDATE`. The path value is a candidate
+`ProjectSession.id`, even though the execution route retains the historical
+parameter name `projectId`.
+
+`ExecutionController.runTests` first resolves `CandidateRequestScope` from the
+authenticated principal and calls:
+
+```text
+ProjectSessionService.getAuthorizedCandidateSession(
+  sessionId,
+  candidateEmail,
+  tokenProjectId,
+  tokenProjectAccessId,
+  tokenTenantId
+)
 ```
-*   Standard Spring MVC Controller annotations. Requires a Bearer token.
 
-```java
-    @PostMapping("/projects/{projectId}/run")
-    @Operation(summary = "Run all test cases for a project")
-    public Mono<ApiResponse<ExecutionResult>> runTests(
-            @PathVariable String projectId,
-            Authentication authentication) {
-        log.info("Running tests for project {} by user {}", projectId, authentication.getName());
-        return testCaseExecutionService.executeTests(projectId, authentication.getName())
-                .map(result -> ApiResponse.success("Tests executed", result));
-    }
+Only after that shared invitation/session check succeeds does it call
+`TestCaseExecutionService.executeTests`.
+
+`ProjectController.submitProject` uses the same authenticated scope. Its
+ordering is deliberately:
+
+```text
+executeTests
+  -> submitProjectSession(sessionId, scope, executionResult)
+  -> return the same ExecutionResult
+```
+
+If test execution fails, latest-submission metrics are not advanced. If metric
+persistence fails, the request does not report a false successful Submit.
+
+## Authorization and Readiness Checks
+
+Execution requires all of the following:
+
+1. The candidate JWT is valid and has `CANDIDATE`.
+2. JWT scope contains the same tenant, project, and exact `ProjectAccess.id`.
+3. The project session exists in that tenant.
+4. `ProjectSession.candidateEmail` matches the authenticated candidate,
+   case-insensitively.
+5. The current invitation remains active, OTP verified, and tied to the same
+   `accessStartedAt`.
+6. The session is canonical `ACTIVE`.
+7. `expiresAt` exists and is in the future.
+8. The recruiter project still exists in the same tenant.
+9. `CandidateProjectReadinessService` confirms the project remains usable.
+10. A `RUNNING` `TerminalSession` exists for this project session.
+
+The terminal requirement produces conflict response:
+
+```text
+Open the challenge terminal before running tests.
+```
+
+This is intentional because tests must evaluate the candidate's current edited
+workspace. The service must not silently fall back to a new image or a clean
+archive.
+
+A future-deadline legacy `SUBMITTED` row from the former submit-ends-attempt
+behavior is normalized to `ACTIVE` by the candidate workspace/session path
+before ordinary execution. `COMPLETED`, elapsed, revoked, mismatched, or
+cross-invitation sessions cannot run tests.
+
+## Workspace Selection
+
+`TestCaseExecutionService` looks up the newest `RUNNING` terminal row by:
+
+```text
+tenantId + projectSessionId + status=RUNNING
+```
+
+For legacy data without tenant scope it uses the equivalent session/status
+lookup. The stored container ID is then passed to Docker exec operations.
+
+No container is created or removed by the execution service. Therefore:
+
+- candidate edits are present during the tests;
+- repeated Run/Submit operations see the latest filesystem state;
+- terminal and preview remain available afterward;
+- AI chat, recruiter chat, screen capture, and signalling remain active; and
+- the workspace retains its original fixed deadline.
+
+## Test Definition Source
+
+Test definitions belong to the recruiter-owned `Project.testCases`, not to
+`ProjectSession`. Candidate attempts reference the project instead of copying
+mutable challenge configuration into the session document.
+
+The stored map is converted with Jackson into a `TestSuite`. If no test map is
+configured, conversion yields no tests, or the suite is empty, the service
+returns a valid empty result:
+
+```json
+{
+  "projectId": "candidate-session-id",
+  "userId": "candidate@example.com",
+  "results": [],
+  "totalTests": 0,
+  "passedTests": 0,
+  "failedTests": 0,
+  "executionTimeMs": 0,
+  "public": true
 }
 ```
-*   `runTests()`: The single entrypoint for test execution. It takes the `projectId` (which in this context is actually the temporary `sessionId` of the candidate's workspace) and passes it directly to the service layer.
 
----
+An empty suite is not treated as a completed candidate attempt.
 
-## 2. `TestCaseExecutionService.java`
+## Execution Ordering
 
-The core orchestrator of the test evaluation engine.
+Configured cases execute sequentially through Reactor `concatMap`. Sequential
+ordering avoids one test racing another against shared files, processes, or
+application state in the same candidate container.
 
-```java
-@Service
-@RequiredArgsConstructor
-@Slf4j
-public class TestCaseExecutionService {
-    private final ProjectSessionRepository projectSessionRepository;
-    private final DockerTerminalService dockerTerminalService;
-    private final ObjectMapper objectMapper;
+The summary is calculated after every case returns:
+
+```text
+totalTests  = result count
+passedTests = results where passed=true
+failedTests = totalTests - passedTests
+executionTimeMs = wall-clock duration for the complete suite
 ```
-*   `ProjectSessionRepository`: Needed to fetch the candidate's current workspace metadata (like which image to use, what the test cases are).
-*   `DockerTerminalService`: Used to spawn a temporary isolated container to run the tests.
 
-```java
-    public Mono<ExecutionResult> executeTests(String sessionId, String userId) {
-        return projectSessionRepository.findById(sessionId)
-                .switchIfEmpty(Mono.error(ApiException.notFound("Project Session not found")))
-                .flatMap(session -> {
-                    if (session.getTestCases() == null || session.getTestCases().isEmpty()) {
-                        return Mono.just(ExecutionResult.builder() // ... default empty result ... .build());
-                    }
+The service does not persist individual result rows. `/submit` copies only the
+latest aggregate passed/total values into the candidate session for recruiter
+Results.
+
+## Supported Test Types
+
+### Command
+
+`command` executes the recruiter-configured command through Docker exec in the
+candidate container. A missing command returns a failed test result rather
+than executing an empty shell line.
+
+When `expectedBodyContains` is configured, stdout must contain that value.
+Otherwise successful command execution is treated as a pass by the current
+adapter.
+
+### File existence
+
+`file_exists` and `file exists` check:
+
+```text
+/workspace/{configuredPath}
 ```
-*   `executeTests()`: First, it looks up the session.
-*   If the project has literally no test cases defined, it short-circuits and immediately returns a dummy `ExecutionResult` with `totalTests=0` and `passedTests=0`.
 
-```java
-                    TestSuite suite = parseTestSuite(session.getTestCases());
-                    if (suite == null || suite.getTests() == null || suite.getTests().isEmpty()) {
-                        return Mono.just(ExecutionResult.builder() // ... default empty result ... .build());
-                    }
+The result reports either `File exists` or a safe file-not-found message.
+Path safety remains part of the execution/container security boundary; test
+definitions are recruiter-owned and must not become candidate-controlled
+shell input.
+
+### HTTP
+
+`http` builds a `curl` request that runs inside the candidate container. It
+supports:
+
+- configured method, defaulting to `GET`;
+- endpoint;
+- query parameters;
+- multipart request parameters;
+- text or JSON payload for `POST`, `PUT`, and `PATCH`;
+- expected HTTP status;
+- expected output using exact or contains matching.
+
+The adapter separates the response body from a trailing
+`HTTP_STATUS:{code}` marker. Connection or curl failure becomes a failed
+test-case result rather than an unhandled parse exception.
+
+## Hidden-Test Projection
+
+Every result inherits `TestCase.isPublic`. For a private test, the service
+replaces candidate-visible identity and diagnostics with:
+
+```text
+Hidden Test Case
+Hidden test case passed
 ```
-*   `parseTestSuite()`: The `testCases` are stored as a raw `Map<String, Object>` in MongoDB. This method uses Jackson `ObjectMapper` to dynamically cast them into strongly-typed `TestCase` Java objects.
 
-```java
-                    String projectId = session.getProjectId();
-                    String imageTag = (projectId != null && !projectId.isEmpty()) 
-                            ? "mutex-template-" + projectId.toLowerCase() 
-                            : "node:20-alpine";
-                    long startTime = System.currentTimeMillis();
+or:
+
+```text
+Hidden Test Case
+Hidden test case failed
 ```
-*   `imageTag`: Figures out which Docker image to boot. If this project was pre-compiled by a Recruiter/Admin, it uses the cached `mutex-template-{id}` image. Otherwise, it falls back to a default `node:20-alpine` image.
 
-```java
-                    return dockerTerminalService.createAndStartContainer(
-                                    sessionId + "-test", userId, imageTag, session.getDockerFilePath(), session.getProjectS3Key())
+The response must not reveal the private command, path, expected status,
+expected output, or raw container output.
+
+## ExecutionResult Contract
+
+`ExecutionResult` contains:
+
+| Field | Meaning |
+|---|---|
+| `projectId` | Candidate session ID retained under the legacy field name |
+| `userId` | Authenticated candidate email |
+| `results` | Ordered test-case results |
+| `totalTests` | Number of executed tests |
+| `passedTests` | Passing-test count |
+| `failedTests` | Failing-test count |
+| `executionTimeMs` | Complete suite wall-clock duration |
+| `public` | Top-level visibility flag; currently defaults true |
+
+Each `TestCaseResult` contains test ID, projected test name, pass/fail,
+candidate-safe message, execution duration, and public/private flag.
+
+## Repeatable Submit Persistence
+
+After `/submit` obtains an `ExecutionResult`,
+`ProjectSessionService.recordSubmission` sets:
+
+```text
+lastSubmissionAt = current server time
+lastSubmissionPassedTests = ExecutionResult.passedTests
+lastSubmissionTotalTests = ExecutionResult.totalTests
+lastSubmissionElapsedSeconds =
+  max(0, seconds(accessStartedAt or createdAt -> lastSubmissionAt))
+updatedAt = current server time
 ```
-*   Calls the Docker daemon to literally spin up a brand new, isolated Linux container specifically for testing. This ensures test runs are completely stateless and sandboxed from each other.
 
-```java
-                            .flatMap(containerSession ->
-                                    startProjectInContainer(containerSession.getContainerId(), session)
+It deliberately does not modify:
+
+- `status`;
+- `submittedAt`;
+- `expiresAt`;
+- `elapsedSeconds`;
+- recording state; or
+- terminal/container state.
+
+A later Submit replaces these four latest-result fields. The backend does not
+append an unbounded result history.
+
+## Finish and Timeout Are Separate
+
+`POST /api/candidate/projects/{sessionId}/finish` is not an execution endpoint.
+It accepts an active scoped attempt, stops the candidate runtime, and persists:
+
+```text
+status = COMPLETED
+submittedAt = current server time
 ```
-*   Waits 3 seconds (inside `startProjectInContainer`) to give the container's internal web server (like Express.js or Spring Boot) time to boot up before we start bombarding it with HTTP tests.
 
-```java
-                                            .then(Flux.fromIterable(suite.getTests())
-                                                    .concatMap(tc -> this.runTestCase(tc, containerSession.getContainerId()))
-```
-*   `Flux.fromIterable()`: Takes the list of test cases and processes them.
-*   `concatMap()`: **Critically important!** Unlike `flatMap` which runs things in parallel, `concatMap` runs them sequentially (one after another). We don't want test cases interfering with each other's state inside the container.
+The browser flushes/finalizes capture before calling Finish. The finish service
+is safe for an already `COMPLETED` row and accepts a legacy `SUBMITTED` row for
+migration compatibility. Candidate UI uses Finish only before the deadline;
+the backend timeout endpoint remains the deadline-specific path.
 
-```java
-                                                    .collectList()
-                                                    .flatMap((List<ExecutionResult.TestCaseResult> results) -> {
-                                                        long elapsed = System.currentTimeMillis() - startTime;
-                                                        int passed = (int) results.stream().filter(ExecutionResult.TestCaseResult::isPassed).count();
-                                                        ExecutionResult result = ExecutionResult.builder()
-                                                                // ... builds final summary ...
-                                                                .build();
-```
-*   `collectList()`: Waits for all sequential tests to finish, then gathers their individual Pass/Fail results into a single list.
-*   Calculates the total time taken and tallies the score (e.g., 4/5 passed).
+`POST /api/candidate/projects/{sessionId}/timeout` is allowed only when
+`expiresAt` is at or before server time. It finalizes any remaining recording,
+stops the runtime, persists `SUBMITTED`, and uses `expiresAt` as
+`submittedAt`. Product access projection maps this terminal timeout state to
+`COMPLETED`.
 
-```java
-                                                        return dockerTerminalService.stopContainer(containerSession.getContainerId())
-                                                                .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
-                                                                .thenReturn(result);
-                                                    })
-```
-*   **Cleanup**: Regardless of whether tests passed or failed, it strictly stops and deletes the temporary testing Docker container so we don't leak memory or disk space on the server.
+The 30-second scheduler marks an elapsed `ACTIVE` row `EXPIRED` only when the
+browser did not complete the timeout workflow.
 
-```java
-                                            )
-                                            .onErrorResume(e -> {
-                                                log.error("Execution error: ", e);
-                                                return dockerTerminalService.stopContainer(containerSession.getContainerId())
-                                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
-                                                        .then(Mono.error(e));
-                                            })
-                            );
-                });
-    }
-```
-*   `onErrorResume()`: If any catastrophic Java exception happens during execution, this catch-block ensures the Docker container is forcefully murdered before bubbling the error up to the user.
+## Recruiter Results Projection
 
-```java
-    private Mono<ExecutionResult.TestCaseResult> runTestCase(TestCase testCase, String containerId) {
-        long start = System.currentTimeMillis();
-        String type = testCase.getType() != null ? testCase.getType() : "command";
-        Mono<ExecutionResult.TestCaseResult> resultMono = switch (type.toLowerCase()) {
-            case "http" -> runHttpTest(testCase, containerId);
-            case "file_exists", "file exists" -> runFileExistsTest(testCase, containerId);
-            case "command" -> runCommandTest(testCase, containerId);
-            default -> Mono.just(ExecutionResult.TestCaseResult.builder() // ... mark as unknown and fail ... .build());
-        };
-```
-*   `runTestCase()`: A routing switch statement. It supports three distinct types of tests:
-*   1. `http`: Simulates an API call against the code.
-*   2. `file_exists`: Checks if the candidate created a specific file.
-*   3. `command`: Runs an arbitrary bash script (like `npm test`).
+Recruiter access endpoints do not return raw `ProjectSession`. They project the
+newest ordinary submission into sanitized `ProjectAccessResponse` fields:
 
-```java
-        return resultMono.map(res -> {
-            res.setPublic(testCase.isPublic());
-            if (!testCase.isPublic()) {
-                res.setTestName("Hidden Test Case");
-                res.setMessage(res.isPassed() ? "Hidden test case passed" : "Hidden test case failed");
-            }
-            return res;
-        });
-    }
-```
-*   **Hidden Tests Logic**: If the recruiter marked a test case as `isPublic = false`, this interceptor masks the output. The candidate will only see "Hidden test case failed" instead of "Expected HTTP 200, got 500", preventing them from hardcoding answers to cheat the test.
+- `lastSubmissionAt`;
+- `lastSubmissionPassedTests`;
+- `lastSubmissionTotalTests`; and
+- `lastSubmissionElapsedSeconds`.
 
-```java
-    private Mono<ExecutionResult.TestCaseResult> runHttpTest(TestCase testCase, String containerId) {
-        // ... extracts method and url ...
-        StringBuilder curlCmd = new StringBuilder("curl -s -w \"\\nHTTP_STATUS:%{http_code}\" -X ")
-                .append(method).append(" ");
-```
-*   `runHttpTest()`: Instead of Java making an HTTP request to the container from the outside, it dynamically builds a `curl` bash command and executes it *inside* the container via Docker Exec.
+`completedAt` is independent terminal completion time. It must not be inferred
+from `lastSubmissionAt`, because a candidate can submit many times and continue
+working.
 
-```java
-        Object rawBody = testCase.getBody();
-        String bodyStr = rawBody instanceof String ? (String) rawBody : (rawBody != null ? rawBody.toString() : "");
+## Failure and Logging Rules
 
-        if (!bodyStr.trim().isEmpty()) {
-            String safeBody = bodyStr.replace("'", "'\\''");
-            curlCmd.append("-H 'Content-Type: application/json' -d '").append(safeBody).append("' ");
-        }
-        curlCmd.append("'").append(url).append("'");
-```
-*   If the test case has a JSON body, it meticulously escapes bash single quotes (`'\'`) so the JSON string doesn't break the `curl` syntax.
+- Logs include session identifiers and controlled failure messages, never
+  candidate source, hidden expected values, JWTs, environment values, or raw
+  provider/storage secrets.
+- Expected authorization/deadline/readiness failures use `ApiException`.
+- A missing running terminal is a conflict, not a reason to build a container.
+- Execution failure does not stop the interactive candidate workspace.
+- No successful response may be returned before required latest-result
+  persistence completes for `/submit`.
 
-```java
-        return dockerTerminalService.execCommand(containerId, curlCmd.toString())
-                .map(output -> {
-                    int statusIdx = output.lastIndexOf("HTTP_STATUS:");
-                    if (statusIdx == -1) {
-                        return ExecutionResult.TestCaseResult.builder() // ... fail with "Is the server running?" ...
-                    }
-```
-*   Executes the `curl` command. Because we used `-w "\nHTTP_STATUS:%{http_code}"`, curl will print the response body followed by the status code.
+## Verification Coverage
 
-```java
-                    String body = output.substring(0, statusIdx);
-                    String statusStr = output.substring(statusIdx + 12).trim();
-                    int statusCode = 0;
-                    try { statusCode = Integer.parseInt(statusStr); } catch (Exception ignored) {}
+The focused test surface includes:
 
-                    boolean statusOk = testCase.getExpectedStatus() == null || statusCode == testCase.getExpectedStatus();
-                    boolean bodyOk = testCase.getExpectedBodyContains() == null || testCase.getExpectedBodyContains().trim().isEmpty() ||
-                            body.contains(testCase.getExpectedBodyContains());
+- `ProjectControllerSubmissionTest`: tests execute before result persistence
+  and the same `ExecutionResult` is returned.
+- `ProjectSessionServiceTest.repeatedSubmissionsUpdateLatestResultAndKeepSessionActive`:
+  a later Submit replaces result metrics and status remains `ACTIVE`.
+- `ProjectSessionServiceTest.finishingActiveSessionStopsRuntimeAndMarksItCompleted`:
+  Finish stops the runtime and persists `COMPLETED`.
+- Recruiter controller/DTO tests: latest metrics and terminal completion are
+  projected independently.
 
-                    boolean passed = statusOk && bodyOk;
-                    String msg = passed ? "Test passed" :
-                            (!statusOk ? "Expected status " + testCase.getExpectedStatus() + " got " + statusCode : "Body mismatch. Got: " + body);
-```
-*   Splits the raw curl output into `body` and `statusCode`.
-*   Checks if the status code matches what the recruiter expected.
-*   Checks if the body text contains the substring the recruiter expected.
-*   Marks the test as passed ONLY if both conditions are met.
-
-```java
-    private Mono<ExecutionResult.TestCaseResult> runFileExistsTest(TestCase testCase, String containerId) {
-        long start = System.currentTimeMillis();
-        String command = "test -f /workspace/" + testCase.getPath() + " && echo EXISTS || echo MISSING";
-        return dockerTerminalService.execCommand(containerId, command)
-                .map(output -> {
-                    boolean passed = output.trim().contains("EXISTS");
-                    // ... returns result ...
-                });
-    }
-```
-*   `runFileExistsTest()`: Executes a simple bash `test -f` command to see if a file path physically exists in the container's Linux filesystem.
-
-```java
-    private Mono<ExecutionResult.TestCaseResult> runCommandTest(TestCase testCase, String containerId) {
-        long start = System.currentTimeMillis();
-        String command = testCase.getCommand();
-        // ... validation ...
-        return dockerTerminalService.execCommand(containerId, command)
-                .map(output -> {
-                    boolean passed = testCase.getExpectedBodyContains() == null ||
-                            testCase.getExpectedBodyContains().trim().isEmpty() ||
-                            output.contains(testCase.getExpectedBodyContains());
-                    // ... returns result ...
-                });
-    }
-```
-*   `runCommandTest()`: Executes the exact raw string provided by the recruiter (e.g., `python test.py`). It then checks if the standard output (`stdout`) contains the expected substring.
-
-```java
-    private TestSuite parseTestSuite(Map<String, Object> testCasesMap) {
-        try {
-            List<TestCase> tests = new ArrayList<>();
-            for (Object obj : testCasesMap.values()) {
-                TestCase tc = objectMapper.convertValue(obj, TestCase.class);
-                tests.add(tc);
-            }
-            return TestSuite.builder().version("1.0").tests(tests).build();
-        } catch (Exception e) {
-            log.error("Failed to parse test suite: {}", e.getMessage());
-            return null;
-        }
-    }
-}
-```
-*   `parseTestSuite()`: Internal helper to convert the dynamic MongoDB JSON map into the structured Java List of `TestCase` objects.
-
----
-
-## 3. DTOs and Models
-
-### Models
-*   **`ExecutionResult.java`**: Fields: `projectId`, `userId`, `totalTests`, `passedTests`, `failedTests`, `executionTimeMs`, `results` (List of `TestCaseResult`). Contains inner class `TestCaseResult` with fields: `testId`, `testName`, `passed`, `message`, `executionTimeMs`, `isPublic`.
-*   **`TestCase.java`**: Defines the instructions for a single test. Fields: `id`, `name`, `type` (`http`, `file_exists`, `command`), `command`, `path`, `method`, `endpoint`, `body`, `expectedStatus`, `expectedBodyContains`, `isPublic`.
-*   **`TestSuite.java`**: A wrapper containing `version` and `List<TestCase> tests`.
+The full backend suite passed on 2026-07-31 with 260 tests, zero failures,
+errors, or skips.

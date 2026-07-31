@@ -5,35 +5,31 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.index.CompoundIndex;
+import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.LocalDateTime;
-import java.util.Map;
-
 @Data
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
 @Document(collection = "project_sessions")
+@CompoundIndex(
+        name = "project_session_tenant_candidate_idx",
+        def = "{'tenantId': 1, 'candidateEmail': 1, 'active': 1, 'createdAt': -1}")
 public class ProjectSession {
     @Builder.Default
     private int active = 1;
     @Id
     private String id;
-    private String userId; // practice user or recruiter
-    private String userRole; // PRACTICE or RECRUITER
-    private String projectId; // null if empty project
-    private String name;
-    private String description;
-    private String projectS3Key; // AWS S3 key for the project's base code (from template)
-    private Map<String, Object> testCases;
+    @Indexed
+    private String tenantId;
+    private String candidateEmail;
+    private String projectId;
     @Builder.Default
-    private String dockerFilePath = "Dockerfile";
-    @Builder.Default
-    private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED
-    
-    private java.util.List<LlmOption> llmOptions;
-    
+    private String status = "ACTIVE"; // ACTIVE, SUBMITTED, COMPLETED, EXPIRED
+
     @Builder.Default
     private long elapsedSeconds = 0; // timer
     @Builder.Default
@@ -41,4 +37,10 @@ public class ProjectSession {
     @Builder.Default
     private LocalDateTime updatedAt = LocalDateTime.now();
     private LocalDateTime submittedAt;
+    private LocalDateTime lastSubmissionAt;
+    private Integer lastSubmissionPassedTests;
+    private Integer lastSubmissionTotalTests;
+    private Long lastSubmissionElapsedSeconds;
+    private LocalDateTime accessStartedAt;
+    private LocalDateTime expiresAt;
 }

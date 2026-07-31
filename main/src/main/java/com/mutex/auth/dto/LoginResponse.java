@@ -6,6 +6,11 @@ public record LoginResponse(
         String email,
         String name,
         String role,
-        boolean emailVerified
+        boolean emailVerified,
+        boolean phoneVerified,
+        String companyName,
+        String companyLogoKey,
+        String themeColor,
+        String tenantId
 ) {
 }

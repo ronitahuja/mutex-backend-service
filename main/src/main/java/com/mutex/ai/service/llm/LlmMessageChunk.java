@@ -8,6 +8,8 @@ public class LlmMessageChunk {
     private String toolCallId;
     private String toolCallName;
     private String toolCallArgs;
+    private Integer inputTokens;
+    private Integer outputTokens;
 
     public boolean isToolCall() {
         return toolCallName != null || toolCallArgs != null;

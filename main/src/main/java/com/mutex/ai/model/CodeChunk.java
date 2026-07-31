@@ -15,5 +15,6 @@ public class CodeChunk {
     private String filePath;
     private int chunkIndex;
     private String content;
-    private List<Double> embedding; // stored in Redis as JSON
+    private String embeddingModel;
+    private List<Double> embedding;
 }

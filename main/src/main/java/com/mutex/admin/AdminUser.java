@@ -7,6 +7,7 @@ import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
+import org.springframework.data.mongodb.core.mapping.Field;
 
 import java.time.LocalDateTime;
 
@@ -16,6 +17,8 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 @Document(collection = "admin_users")
 public class AdminUser {
+    public static final String SYSTEM_CREATOR = "SYSTEM";
+
     @Builder.Default
     private int active = 1;
     @Id
@@ -26,7 +29,17 @@ public class AdminUser {
 
     private String passwordHash;
     private String name;
-    private String createdBy; // email of the admin who added this user (null for root)
+
+    @Builder.Default
+    @Field("email_verified")
+    private boolean emailVerified = false;
+
+    @Builder.Default
+    @Field("phone_verified")
+    private boolean phoneVerified = false;
+
+    @Builder.Default
+    private String createdBy = SYSTEM_CREATOR;
 
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();

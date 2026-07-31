@@ -9,30 +9,73 @@ import reactor.core.publisher.Mono;
 
 @Repository
 public interface ProjectAccessRepository extends ReactiveMongoRepository<ProjectAccess, String> {
-    @Query("{ 'recruiterProjectId': ?0, 'active': 1 }")
-    Flux<ProjectAccess> findByRecruiterProjectId(String recruiterProjectId);
+    @Query(value = "{ 'projectId': ?0, 'active': 1 }", sort = "{ 'grantedAt': -1 }")
+    Flux<ProjectAccess> findByProjectId(String projectId);
 
-    @Query("{ 'recruiterProjectId': ?0, 'userEmail': ?1, 'active': 1 }")
-    Mono<ProjectAccess> findByRecruiterProjectIdAndUserEmail(String recruiterProjectId, String userEmail);
+    @Query(
+            value = "{ 'tenantId': ?0, 'projectId': ?1, 'active': 1 }",
+            sort = "{ 'grantedAt': -1 }")
+    Flux<ProjectAccess> findByTenantIdAndProjectId(
+            String tenantId,
+            String projectId);
 
-    @Query("{ 'userEmail': ?0, 'active': 1 }")
-    Flux<ProjectAccess> findByUserEmail(String userEmail);
+    Flux<ProjectAccess>
+    findAllByProjectIdAndCandidateEmailAndActiveOrderByGrantedAtDescIdDesc(
+            String projectId,
+            String candidateEmail,
+            int active);
 
-    default Flux<ProjectAccess> findByUserEmailAndActiveTrue(String userEmail) {
-        return findByUserEmail(userEmail);
+    Flux<ProjectAccess>
+    findAllByTenantIdAndProjectIdAndCandidateEmailAndActiveOrderByGrantedAtDescIdDesc(
+            String tenantId,
+            String projectId,
+            String candidateEmail,
+            int active);
+
+    @Query("{ 'candidateEmail': ?0, 'active': 1 }")
+    Flux<ProjectAccess> findByCandidateEmail(String candidateEmail);
+
+    @Query("{ 'invitationTokenHash': ?0, 'active': 1 }")
+    Mono<ProjectAccess> findByInvitationTokenHash(String invitationTokenHash);
+
+    @Query("{ 'invitationTokenHash': ?0, 'tenantId': ?1, 'active': 1 }")
+    Mono<ProjectAccess> findByInvitationTokenHashAndTenantId(
+            String invitationTokenHash,
+            String tenantId);
+
+    default Flux<ProjectAccess> findByCandidateEmailAndActiveTrue(
+            String candidateEmail) {
+        return findByCandidateEmail(candidateEmail);
     }
 
-    @Query(value = "{ 'recruiterProjectId': ?0, 'userEmail': ?1, 'active': 1 }", exists = true)
-    Mono<Boolean> existsByRecruiterProjectIdAndUserEmail(String recruiterProjectId, String userEmail);
+    @Query(
+            value = "{ 'projectId': ?0, 'candidateEmail': ?1, 'active': 1 }",
+            exists = true)
+    Mono<Boolean> existsByProjectIdAndCandidateEmail(
+            String projectId,
+            String candidateEmail);
 
-    default Mono<Boolean> existsByRecruiterProjectIdAndUserEmailAndActiveTrue(String recruiterProjectId, String userEmail) {
-        return existsByRecruiterProjectIdAndUserEmail(recruiterProjectId, userEmail);
+    @Query(
+            value = "{ 'tenantId': ?0, 'projectId': ?1, 'candidateEmail': ?2, 'active': 1 }",
+            exists = true)
+    Mono<Boolean> existsByTenantIdAndProjectIdAndCandidateEmail(
+            String tenantId,
+            String projectId,
+            String candidateEmail);
+
+    default Mono<Boolean> existsByProjectIdAndCandidateEmailAndActiveTrue(
+            String projectId,
+            String candidateEmail) {
+        return existsByProjectIdAndCandidateEmail(projectId, candidateEmail);
     }
 
-    Mono<Void> deleteByRecruiterProjectId(String recruiterProjectId);
+    Mono<Void> deleteByProjectId(String projectId);
 
     @Query("{ '_id': ?0, 'active': 1 }")
     Mono<ProjectAccess> findById(String id);
+
+    @Query("{ '_id': ?0, 'tenantId': ?1, 'active': 1 }")
+    Mono<ProjectAccess> findByIdAndTenantId(String id, String tenantId);
 
     @Query("{ 'active': 1 }")
     Flux<ProjectAccess> findAll();

@@ -2,9 +2,11 @@ package com.mutex.project.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mutex.common.exception.ApiException;
+import com.mutex.auth.repository.RecruiterUserRepository;
 import com.mutex.project.model.Project;
 import com.mutex.project.model.ProjectFile;
 import com.mutex.project.repository.ProjectRepository;
+import com.mutex.storage.R2StorageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -24,12 +26,33 @@ import java.util.Map;
 @Slf4j
 public class ProjectGeneratorService {
     private final ProjectRepository projectRepository;
+    private final RecruiterUserRepository recruiterUserRepository;
     private final ObjectMapper objectMapper;
+    private final R2StorageService r2StorageService;
 
-    private final String STORAGE_DIR = "storage";
-    private final String PROJECTS_DIR = "projects";
+    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, String ownerId, String openAiApiKey, String model) {
+        return generateProject(
+                description,
+                dockerImage,
+                difficulty,
+                category,
+                language,
+                ownerId,
+                openAiApiKey,
+                model,
+                null);
+    }
 
-    public Mono<Project> generateProject(String description, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId, String openAiApiKey, String model) {
+    public Mono<Project> generateProject(
+            String description,
+            String dockerImage,
+            String difficulty,
+            String category,
+            String language,
+            String ownerId,
+            String openAiApiKey,
+            String model,
+            String requestTenantId) {
         if (openAiApiKey == null || openAiApiKey.isEmpty()) {
             return Mono.error(ApiException.badRequest("OpenAI API key not configured"));
         }
@@ -40,8 +63,31 @@ public class ProjectGeneratorService {
         String systemPrompt = buildGenerationSystemPrompt();
         String userPrompt = buildGenerationUserPrompt(description, dockerImage, difficulty, category, language);
 
-        return callOpenAI(systemPrompt, userPrompt, openAiApiKey, model)
-                .flatMap(aiResponse -> parseAndSaveProject(aiResponse, dockerImage, difficulty, category, language, isPublic, ownerId));
+        return (requestTenantId == null || requestTenantId.isBlank()
+                ? recruiterUserRepository.findById(ownerId)
+                : recruiterUserRepository.findByIdAndTenantId(
+                        ownerId,
+                        requestTenantId))
+                .map(recruiter -> recruiter.getTenantId())
+                .filter(tenantId -> tenantId != null
+                        && !tenantId.isBlank())
+                .switchIfEmpty(Mono.error(ApiException.forbidden(
+                        "Recruiter tenant scope is unavailable")))
+                .flatMap(tenantId ->
+                        callOpenAI(
+                                systemPrompt,
+                                userPrompt,
+                                openAiApiKey,
+                                model)
+                                .flatMap(aiResponse ->
+                                        parseAndSaveProject(
+                                                aiResponse,
+                                                dockerImage,
+                                                difficulty,
+                                                category,
+                                                language,
+                                                ownerId,
+                                                tenantId)));
     }
 
     private String buildGenerationSystemPrompt() {
@@ -114,7 +160,14 @@ public class ProjectGeneratorService {
     }
 
     @SuppressWarnings("unchecked")
-    private Mono<Project> parseAndSaveProject(String aiResponse, String dockerImage, String difficulty, String category, String language, boolean isPublic, String ownerId) {
+    private Mono<Project> parseAndSaveProject(
+            String aiResponse,
+            String dockerImage,
+            String difficulty,
+            String category,
+            String language,
+            String ownerId,
+            String tenantId) {
         try {
             // Extract JSON from potential markdown code blocks
             String json = aiResponse;
@@ -141,7 +194,7 @@ public class ProjectGeneratorService {
             }
 
             Project project = Project.builder()
-                    .isPublic(isPublic)
+                    .tenantId(tenantId)
                     .ownerId(ownerId)
                     .name((String) parsed.getOrDefault("name", "Generated Project"))
                     .description((String) parsed.getOrDefault("description", "AI-generated project"))
@@ -153,7 +206,6 @@ public class ProjectGeneratorService {
                     .dockerFilePath("Dockerfile")
                     .testCases((Map<String, Object>) parsed.get("testCases"))
                     .status("ACTIVE")
-                    .order(99)
                     .estimatedMinutes(60)
                     .createdAt(LocalDateTime.now())
                     .updatedAt(LocalDateTime.now())
@@ -166,7 +218,7 @@ public class ProjectGeneratorService {
                         }
                         return createZipFromMemory(savedProject.getId(), projectFiles)
                                 .flatMap(key -> {
-                                    savedProject.setProjectS3Key(key);
+                                    savedProject.setProjectArchiveKey(key);
                                     return projectRepository.save(savedProject);
                                 });
                     });
@@ -178,13 +230,10 @@ public class ProjectGeneratorService {
 
     private Mono<String> createZipFromMemory(String id, List<ProjectFile> files) {
         return Mono.fromCallable(() -> {
-            String key = PROJECTS_DIR + "/" + id + ".zip";
-            java.nio.file.Path path = java.nio.file.Paths.get(STORAGE_DIR, PROJECTS_DIR, id + ".zip");
-            java.io.File parentDir = path.getParent().toFile();
-            if (!parentDir.exists()) {
-                parentDir.mkdirs();
-            }
-            try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(path.toFile()))) {
+            java.io.ByteArrayOutputStream output =
+                    new java.io.ByteArrayOutputStream();
+            try (java.util.zip.ZipOutputStream zos =
+                         new java.util.zip.ZipOutputStream(output)) {
                 for (ProjectFile file : files) {
                     if (file.isDirectory()) continue;
                     java.util.zip.ZipEntry zipEntry = new java.util.zip.ZipEntry(file.getPath());
@@ -193,8 +242,10 @@ public class ProjectGeneratorService {
                     zos.closeEntry();
                 }
             }
-            return key;
-        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+            return output.toByteArray();
+        })
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(zipBytes ->
+                        r2StorageService.saveProjectZip(id, zipBytes));
     }
 }
-

@@ -1,5 +1,6 @@
 package com.mutex.ai.service.llm;
 
+import com.mutex.common.exception.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -31,12 +32,18 @@ public class ClaudeApi implements LlmApi {
 
     @Override
     @SuppressWarnings("unchecked")
-    public Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools) {
+    public Flux<LlmMessageChunk> streamChat(
+            List<Map<String, Object>> messages,
+            String systemPrompt,
+            String model,
+            Double temperature,
+            List<Map<String, Object>> tools,
+            Integer maxOutputTokens) {
         Map<String, Object> requestBody = new HashMap<>();
         requestBody.put("model", model != null ? model : "claude-3-5-sonnet-20241022");
         requestBody.put("messages", messages);
         requestBody.put("stream", true);
-        requestBody.put("max_tokens", 2048);
+        requestBody.put("max_tokens", maxOutputTokens);
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
             requestBody.put("system", systemPrompt);
         }
@@ -56,16 +63,33 @@ public class ClaudeApi implements LlmApi {
                 .bodyValue(requestBody)
                 .retrieve()
                 .bodyToFlux(String.class)
-                .filter(line -> line.startsWith("data: "))
-                .mapNotNull(line -> {
+                .mapNotNull(LlmSsePayload::extract)
+                .mapNotNull(json -> {
                     try {
-                        String json = line.substring(6);
                         Map<String, Object> response = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
                         String type = (String) response.get("type");
                         
                         LlmMessageChunk chunk = new LlmMessageChunk();
 
-                        if ("content_block_delta".equals(type)) {
+                        if ("message_start".equals(type)) {
+                            Map<String, Object> message =
+                                    (Map<String, Object>) response.get("message");
+                            Map<String, Object> usage = message != null
+                                    ? (Map<String, Object>) message.get("usage")
+                                    : null;
+                            if (usage != null) {
+                                chunk.setInputTokens(numberValue(usage.get("input_tokens")));
+                                chunk.setOutputTokens(numberValue(usage.get("output_tokens")));
+                                return chunk;
+                            }
+                        } else if ("message_delta".equals(type)) {
+                            Map<String, Object> usage =
+                                    (Map<String, Object>) response.get("usage");
+                            if (usage != null) {
+                                chunk.setOutputTokens(numberValue(usage.get("output_tokens")));
+                                return chunk;
+                            }
+                        } else if ("content_block_delta".equals(type)) {
                             Map<String, Object> delta = (Map<String, Object>) response.get("delta");
                             if (delta != null) {
                                 if ("text_delta".equals(delta.get("type"))) {
@@ -98,14 +122,23 @@ public class ClaudeApi implements LlmApi {
                         
                         return null;
                     } catch (Exception e) {
+                        log.warn(
+                                "Ignoring malformed Claude stream event: {}",
+                                e.getClass().getSimpleName());
                         return null;
                     }
                 })
                 .onErrorResume(e -> {
-                    log.error("Error streaming Claude response: {}", e.getMessage());
-                    LlmMessageChunk errChunk = new LlmMessageChunk();
-                    errChunk.setContent("Error getting AI response: " + e.getMessage());
-                    return Flux.just(errChunk);
+                    log.warn(
+                            "Claude streaming request failed: {}",
+                            e.getClass().getSimpleName());
+                    return Flux.error(new ApiException(
+                            "The AI provider request failed.",
+                            org.springframework.http.HttpStatus.BAD_GATEWAY));
                 });
+    }
+
+    private Integer numberValue(Object value) {
+        return value instanceof Number number ? number.intValue() : null;
     }
 }

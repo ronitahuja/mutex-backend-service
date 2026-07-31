@@ -6,7 +6,9 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.index.Indexed;
+import org.springframework.data.mongodb.core.index.CompoundIndex;
 import org.springframework.data.mongodb.core.mapping.Document;
+import org.springframework.data.mongodb.core.mapping.Field;
 
 import java.time.LocalDateTime;
 
@@ -15,24 +17,36 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 @Document(collection = "tenant_users")
+@CompoundIndex(
+        name = "uq_tenant_admin_tenant_email_v2",
+        def = "{'tenantId': 1, 'email': 1}",
+        unique = true)
 public class TenantUser {
+    public static final String SYSTEM_CREATOR = "SYSTEM";
+
     @Builder.Default
     private int active = 1;
     @Id
     private String id;
+    @Indexed
+    private String tenantId;
     private String name;
-    @Indexed(unique = true)
     private String email;
     private String passwordHash;
     private String phone;
-    private String companyName;
-    private String companyLogoKey; // path to logo in local storage
-    
+    @Builder.Default
+    private String createdBy = SYSTEM_CREATOR;
 
     @Builder.Default
     private UserRole role = UserRole.TENANT_ADMIN;
     @Builder.Default
+    @Field("email_verified")
     private boolean emailVerified = false;
+
+    @Builder.Default
+    @Field("phone_verified")
+    private boolean phoneVerified = false;
+
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();
     @Builder.Default

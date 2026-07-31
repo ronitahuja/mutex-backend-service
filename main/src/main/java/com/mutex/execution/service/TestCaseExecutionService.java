@@ -5,8 +5,12 @@ import com.mutex.common.exception.ApiException;
 import com.mutex.execution.model.ExecutionResult;
 import com.mutex.execution.model.TestCase;
 import com.mutex.execution.model.TestSuite;
+import com.mutex.project.model.Project;
 import com.mutex.project.model.ProjectSession;
+import com.mutex.project.repository.ProjectRepository;
 import com.mutex.project.repository.ProjectSessionRepository;
+import com.mutex.project.service.CandidateProjectReadinessService;
+import com.mutex.terminal.repository.TerminalSessionRepository;
 import com.mutex.terminal.service.DockerTerminalService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -14,7 +18,7 @@ import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
-import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -24,83 +28,129 @@ import java.util.Map;
 @Slf4j
 public class TestCaseExecutionService {
     private final ProjectSessionRepository projectSessionRepository;
+    private final ProjectRepository projectRepository;
+    private final TerminalSessionRepository terminalSessionRepository;
     private final DockerTerminalService dockerTerminalService;
     private final ObjectMapper objectMapper;
+    private final CandidateProjectReadinessService candidateProjectReadinessService;
 
     public Mono<ExecutionResult> executeTests(String sessionId, String userId) {
-        return projectSessionRepository.findById(sessionId)
+        return executeTests(sessionId, userId, null);
+    }
+
+    public Mono<ExecutionResult> executeTests(
+            String sessionId,
+            String userId,
+            String tenantId) {
+        Mono<ProjectSession> sessionLookup = tenantId == null
+                || tenantId.isBlank()
+                ? projectSessionRepository.findById(sessionId)
+                : projectSessionRepository.findByIdAndTenantId(
+                        sessionId,
+                        tenantId);
+        return sessionLookup
                 .switchIfEmpty(Mono.error(ApiException.notFound("Project Session not found")))
                 .flatMap(session -> {
-                    if (session.getTestCases() == null || session.getTestCases().isEmpty()) {
-                        return Mono.just(ExecutionResult.builder()
-                                .projectId(sessionId)
-                                .userId(userId)
-                                .results(List.of())
-                                .totalTests(0)
-                                .passedTests(0)
-                                .failedTests(0)
-                                .executionTimeMs(0)
-                                .build());
+                    if (!"ACTIVE".equals(session.getStatus())
+                            || session.getCandidateEmail() == null
+                            || !session.getCandidateEmail().equalsIgnoreCase(
+                                    userId)) {
+                        return Mono.error(ApiException.forbidden(
+                                "Access denied to this challenge session"));
                     }
-
-                    TestSuite suite = parseTestSuite(session.getTestCases());
-                    if (suite == null || suite.getTests() == null || suite.getTests().isEmpty()) {
-                        return Mono.just(ExecutionResult.builder()
-                                .projectId(sessionId)
-                                .userId(userId)
-                                .results(List.of())
-                                .totalTests(0)
-                                .passedTests(0)
-                                .failedTests(0)
-                                .executionTimeMs(0)
-                                .build());
+                    if (session.getExpiresAt() == null
+                            || !session.getExpiresAt().isAfter(LocalDateTime.now())) {
+                        return Mono.error(ApiException.forbidden("Challenge time has ended"));
                     }
-
-                    String projectId = session.getProjectId();
-                    String imageTag = (projectId != null && !projectId.isEmpty()) 
-                            ? "mutex-template-" + projectId.toLowerCase() 
-                            : "node:20-alpine";
-                    long startTime = System.currentTimeMillis();
-                    return dockerTerminalService.createAndStartContainer(
-                                    sessionId + "-test", userId, imageTag, session.getDockerFilePath(), session.getProjectS3Key())
-                            .flatMap(containerSession ->
-                                    startProjectInContainer(containerSession.getContainerId(), session)
-                                            .then(Flux.fromIterable(suite.getTests())
-                                                    // Execute tests sequentially
-                                                    .concatMap(tc -> this.runTestCase(tc, containerSession.getContainerId()))
-                                                    .collectList()
-                                                    .flatMap((List<ExecutionResult.TestCaseResult> results) -> {
-                                                        long elapsed = System.currentTimeMillis() - startTime;
-                                                        int passed = (int) results.stream().filter(ExecutionResult.TestCaseResult::isPassed).count();
-                                                        ExecutionResult result = ExecutionResult.builder()
-                                                                .projectId(sessionId)
-                                                                .userId(userId)
-                                                                .results(results)
-                                                                .totalTests(results.size())
-                                                                .passedTests(passed)
-                                                                .failedTests(results.size() - passed)
-                                                                .executionTimeMs(elapsed)
-                                                                .build();
-                                                        return dockerTerminalService.stopContainer(containerSession.getContainerId())
-                                                                .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
-                                                                .thenReturn(result);
-                                                    })
-                                            )
-                                            // Make sure container is cleaned up even if error occurs
-                                            .onErrorResume(e -> {
-                                                log.error("Execution error: ", e);
-                                                return dockerTerminalService.stopContainer(containerSession.getContainerId())
-                                                        .then(dockerTerminalService.removeContainer(containerSession.getContainerId()))
-                                                        .then(Mono.error(e));
-                                            })
-                            );
+                    Mono<Project> projectLookup = tenantId == null
+                            || tenantId.isBlank()
+                            ? projectRepository.findById(
+                                    session.getProjectId())
+                            : projectRepository.findByIdAndTenantId(
+                                    session.getProjectId(),
+                                    tenantId);
+                    return projectLookup
+                            .switchIfEmpty(Mono.error(ApiException.notFound(
+                                    "Challenge not found")))
+                            .flatMap(candidateProjectReadinessService::requireReady)
+                            .flatMap(readyProject -> executeProjectTests(
+                                    sessionId,
+                                    userId,
+                                    readyProject));
                 });
     }
 
-    private Mono<Void> startProjectInContainer(String containerId, ProjectSession session) {
-        // With custom Dockerfiles, the container's CMD or ENTRYPOINT handles starting the project.
-        // We just delay slightly to let it boot.
-        return Mono.delay(Duration.ofSeconds(3)).then();
+    private Mono<ExecutionResult> executeProjectTests(
+            String sessionId,
+            String userId,
+            Project project) {
+        if (project.getTestCases() == null || project.getTestCases().isEmpty()) {
+            return Mono.just(emptyResult(sessionId, userId));
+        }
+
+        TestSuite suite = parseTestSuite(project.getTestCases());
+        if (suite == null || suite.getTests() == null || suite.getTests().isEmpty()) {
+            return Mono.just(emptyResult(sessionId, userId));
+        }
+
+        long startTime = System.currentTimeMillis();
+        Mono<com.mutex.terminal.model.TerminalSession> terminalLookup =
+                project.getTenantId() == null
+                        || project.getTenantId().isBlank()
+                        ? terminalSessionRepository
+                                .findFirstByProjectSessionIdAndStatusOrderByCreatedAtDesc(
+                                        sessionId,
+                                        "RUNNING")
+                        : terminalSessionRepository
+                                .findFirstByTenantIdAndProjectSessionIdAndStatusOrderByCreatedAtDesc(
+                                        project.getTenantId(),
+                                        sessionId,
+                                        "RUNNING");
+        return terminalLookup
+                .switchIfEmpty(Mono.error(ApiException.conflict(
+                        "Open the challenge terminal before running tests.")))
+                .flatMap(containerSession ->
+                        startProjectInContainer(containerSession.getContainerId())
+                                .thenMany(Flux.fromIterable(suite.getTests())
+                                        .concatMap(tc -> runTestCase(
+                                                tc,
+                                                containerSession.getContainerId())))
+                                .collectList()
+                                .map(results -> {
+                                    long elapsed = System.currentTimeMillis() - startTime;
+                                    int passed = (int) results.stream()
+                                            .filter(ExecutionResult.TestCaseResult::isPassed)
+                                            .count();
+                                    return ExecutionResult.builder()
+                                            .projectId(sessionId)
+                                            .userId(userId)
+                                            .results(results)
+                                            .totalTests(results.size())
+                                            .passedTests(passed)
+                                            .failedTests(results.size() - passed)
+                                            .executionTimeMs(elapsed)
+                                            .build();
+                                }))
+                .doOnError(error -> log.error(
+                        "Test execution failed: {}",
+                        error.getMessage()));
+    }
+
+    private ExecutionResult emptyResult(String sessionId, String userId) {
+        return ExecutionResult.builder()
+                .projectId(sessionId)
+                .userId(userId)
+                .results(List.of())
+                .totalTests(0)
+                .passedTests(0)
+                .failedTests(0)
+                .executionTimeMs(0)
+                .build();
+    }
+
+    private Mono<Void> startProjectInContainer(String containerId) {
+        // The candidate workspace is already running and contains the candidate's edits.
+        return Mono.empty();
     }
 
     private Mono<ExecutionResult.TestCaseResult> runTestCase(TestCase testCase, String containerId) {

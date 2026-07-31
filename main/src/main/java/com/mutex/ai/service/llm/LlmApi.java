@@ -5,5 +5,11 @@ import java.util.List;
 import java.util.Map;
 
 public interface LlmApi {
-    Flux<LlmMessageChunk> streamChat(List<Map<String, Object>> messages, String systemPrompt, String model, Double temperature, List<Map<String, Object>> tools);
+    Flux<LlmMessageChunk> streamChat(
+            List<Map<String, Object>> messages,
+            String systemPrompt,
+            String model,
+            Double temperature,
+            List<Map<String, Object>> tools,
+            Integer maxOutputTokens);
 }
